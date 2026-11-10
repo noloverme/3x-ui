@@ -647,7 +647,7 @@ export default function ClientDeviceAnalyticsModal({
       ),
     },
     {
-      title: t('pages.clients.deviceModel') || 'Model / OS',
+      title: t('pages.xray.warp.deviceModel') || 'Model / OS',
       dataIndex: 'deviceModel',
       key: 'deviceModel',
       render: (_: string, row: DeviceAnalyticsDevice) => (
@@ -788,12 +788,12 @@ export default function ClientDeviceAnalyticsModal({
         </div>
 
         <div className="device-analytics-toolbar-right">
-          <Tooltip title={t('reload')}>
+          <Tooltip title={t('refresh')}>
             <Button
               icon={<ReloadOutlined aria-hidden spin={loading} />}
               onClick={fetchAnalytics}
               loading={loading}
-              aria-label={t('reload')}
+              aria-label={t('refresh')}
             />
           </Tooltip>
         </div>
@@ -924,7 +924,7 @@ export default function ClientDeviceAnalyticsModal({
                   </div>
                   <div className="device-analytics-details-row">
                     <div className="device-analytics-details-label">
-                      {t('pages.clients.deviceModel') || 'Model & OS'}
+                      {t('pages.xray.warp.deviceModel') || 'Model & OS'}
                     </div>
                     <div className="device-analytics-details-val">
                       {(selectedNode.data as DeviceAnalyticsDevice).deviceModel || 'Unknown'}{' '}

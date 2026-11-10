@@ -218,7 +218,7 @@ export default function InboundList({
       {
         key: 'subOrder',
         icon: <OrderedListOutlined aria-hidden />,
-        label: t('pages.inbounds.subOrder', 'Порядок в подписке'),
+        label: 'Порядок в подписке',
       },
     ],
     onClick: ({ key }) => onGeneralAction(key as GeneralAction),
@@ -240,9 +240,9 @@ export default function InboundList({
           <Button
             icon={<OrderedListOutlined aria-hidden />}
             onClick={onOpenSubOrder}
-            aria-label={t('pages.inbounds.subOrder', 'Порядок в подписке')}
+            aria-label="Порядок в подписке"
           >
-            {!isMobile && t('pages.inbounds.subOrder', 'Порядок в подписке')}
+            {!isMobile && 'Порядок в подписке'}
           </Button>
           <Dropdown trigger={['click']} menu={generalActionsMenu}>
             <Button

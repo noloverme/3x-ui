@@ -9,6 +9,7 @@ import {
 } from '@ant-design/icons';
 
 import { HttpUtil } from '@/utils';
+import { selectTagRender } from '@/components/form';
 import type { ClientRecord, InboundOption } from '@/hooks/useClients';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import type { BulkAttachResult } from '@/schemas/client';
@@ -242,6 +243,7 @@ export default function BulkAttachInboundsModal({
         >
           <Select
             mode="multiple"
+            tagRender={selectTagRender}
             style={{ width: '100%' }}
             value={targetEmails}
             onChange={setTargetEmails}
@@ -249,7 +251,6 @@ export default function BulkAttachInboundsModal({
             placeholder="Выберите клиентов из списка..."
             aria-label="Клиенты"
             showSearch={{ optionFilterProp: 'label' }}
-            maxTagCount="responsive"
             allowClear
           />
         </Card>
@@ -285,6 +286,7 @@ export default function BulkAttachInboundsModal({
           ) : (
             <Select
               mode="multiple"
+              tagRender={selectTagRender}
               style={{ width: '100%' }}
               value={targetIds}
               onChange={setTargetIds}
@@ -292,7 +294,6 @@ export default function BulkAttachInboundsModal({
               placeholder={t('pages.clients.attachToInboundsTargets')}
               aria-label={t('pages.clients.attachToInboundsTargets')}
               showSearch={{ optionFilterProp: 'label' }}
-              maxTagCount="responsive"
               allowClear
             />
           )}
