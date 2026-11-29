@@ -147,8 +147,8 @@ type subControllerConfig struct {
 	subAutoSelect      bool
 	subAutoSelectTitle string
 	subDefaultFormat   string
-	rateLimiter       *subRateLimiter
-	trustedProxyCIDRs string
+	rateLimiter        *subRateLimiter
+	trustedProxyCIDRs  string
 }
 
 type SUBControllerOption func(*subControllerConfig)
