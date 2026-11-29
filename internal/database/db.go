@@ -77,6 +77,7 @@ func allModels() []any {
 		&model.ClientHwid{},
 		&model.ClientExternalLink{},
 		&model.ClientGroup{},
+		&model.HostGroupClientGroup{},
 		&model.InboundFallback{},
 		&model.Host{},
 		&model.HostTombstone{},
@@ -87,6 +88,9 @@ func allModels() []any {
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
+		&model.XrayTrafficReceipt{},
+		&model.ClientTrafficWindow{},
+		&model.ClientChangeLog{},
 	}
 }
 
@@ -112,6 +116,14 @@ func migrateInboundExcludeFromSubColumn() error {
 		return nil
 	}
 	return migrator.AddColumn(&model.Inbound{}, "ExcludeFromSub")
+}
+
+func migrateInboundPreserveClientTrafficColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Inbound{}) || migrator.HasColumn(&model.Inbound{}, "preserve_client_traffic") {
+		return nil
+	}
+	return migrator.AddColumn(&model.Inbound{}, "PreserveClientTraffic")
 }
 
 func migrateClientHwidIPColumns() error {
@@ -151,6 +163,9 @@ func initModels() error {
 		return err
 	}
 	if err := migrateInboundExcludeFromSubColumn(); err != nil {
+		return err
+	}
+	if err := migrateInboundPreserveClientTrafficColumn(db); err != nil {
 		return err
 	}
 	if err := migrateClientHwidIPColumns(); err != nil {
@@ -1778,6 +1793,13 @@ func runSeeders(isUsersEmpty bool) error {
 		return err
 	}
 
+	if err := EnsureClientGroupRows(); err != nil {
+		return err
+	}
+	if err := PruneHostGroupClientGroups(); err != nil {
+		return err
+	}
+
 	// Self-gated on the "MtprotoSecretsToClients" row.
 	if err := seedMtprotoSecretsToClients(); err != nil {
 		return err
@@ -1848,6 +1870,11 @@ func resetIpLimitsWithoutFail2ban() error {
 	}
 	if slices.Contains(history, "ResetIpLimitNoFail2ban") {
 		return nil
+	}
+
+	// An explicit enforcement choice can change independently of client limits.
+	if _, configured := os.LookupEnv("XUI_ENABLE_FAIL2BAN"); configured {
+		return db.Create(&model.HistoryOfSeeders{SeederName: "ResetIpLimitNoFail2ban"}).Error
 	}
 
 	state, probeErr := fail2banEnforcementState()

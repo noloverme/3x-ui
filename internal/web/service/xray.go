@@ -89,6 +89,10 @@ type XrayService struct {
 	settingService SettingService
 	nodeService    NodeService
 	xrayAPI        xray.XrayAPI
+
+	trafficMu      sync.Mutex
+	trafficAPI     xray.XrayAPI
+	trafficProcess *xray.Process
 }
 
 // IsXrayRunning checks if the Xray process is currently running.
@@ -309,6 +313,7 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 					c.AllowedIPs = inboundClient.AllowedIPs
 					c.PreSharedKey = inboundClient.PreSharedKey
 					c.PublicKey = inboundClient.PublicKey
+					c.WireguardDevices = inboundClient.WireguardDevices
 					// #6731: a nil settings keepalive must not keep the other tunnel's value.
 					if inboundClient.KeepAlive == nil {
 						c.KeepAlive = nil
@@ -317,7 +322,7 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 						c.KeepAlive = &keepalive
 					}
 				}
-				wgPeers = append(wgPeers, model.WireguardPeerFromClient(c))
+				wgPeers = append(wgPeers, model.WireguardPeersFromClient(c)...)
 				continue
 			}
 			finalClients = append(finalClients, entry)
@@ -439,6 +444,9 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 	subSvc := &OutboundSubscriptionService{}
 	if prepend, appendList, err := subSvc.activeOutboundsSplit(); err == nil && (len(prepend) > 0 || len(appendList) > 0) {
 		mergeSubscriptionOutbounds(xrayConfig, prepend, appendList)
+		if err := transformAmneziaWGOutbounds(xrayConfig); err != nil {
+			return nil, err
+		}
 	}
 
 	// Route opted-in local mtproto inbounds through the core's router. Each one
@@ -487,7 +495,7 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		injectPanelEgress(xrayConfig, egressTag)
 	}
 
-	nodes, err := s.nodeService.GetAll()
+	nodes, err := s.nodeService.ListOperational()
 	if err != nil {
 		logger.Warning("read nodes for egress injection failed:", err)
 	} else {
@@ -1141,10 +1149,24 @@ func mergeSubscriptionOutbounds(cfg *xray.Config, prepend, appendList []any) {
 			return
 		}
 	}
+
+	// Template outbounds take tag priority (must not be altered by injected subscriptions).
+	usedTags := make(map[string]bool)
+	for _, item := range templateOutbounds {
+		if ob, ok := item.(map[string]any); ok {
+			if tag, _ := ob["tag"].(string); tag != "" {
+				usedTags[tag] = true
+			}
+		}
+	}
+
+	prependClean := dedupeSubscriptionOutboundList(prepend, usedTags)
+	appendClean := dedupeSubscriptionOutboundList(appendList, usedTags)
+
 	var merged []any
-	merged = append(merged, prepend...)
+	merged = append(merged, prependClean...)
 	merged = append(merged, templateOutbounds...)
-	merged = append(merged, appendList...)
+	merged = append(merged, appendClean...)
 	combined, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		return
@@ -1366,23 +1388,34 @@ func stripDisabledRules(routerCfg json_util.RawMessage) json_util.RawMessage {
 
 // GetXrayTraffic fetches the current traffic statistics from the running Xray process.
 func (s *XrayService) GetXrayTraffic() ([]*xray.Traffic, []*xray.ClientTraffic, error) {
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
+
 	process := currentXrayProcess()
 	if process == nil || !process.IsRunning() {
 		err := ErrXrayNotRunning
 		logger.Debug("Attempted to fetch Xray traffic, but Xray is not running:", err)
 		return nil, nil, err
 	}
+	if s.trafficProcess != process {
+		s.trafficAPI.ResetTrafficForManagedProcess()
+		s.trafficProcess = process
+	}
 	apiPort := process.GetAPIPort()
-	if err := s.xrayAPI.Init(apiPort); err != nil {
+	if err := s.trafficAPI.Init(apiPort); err != nil {
 		logger.Debug("Failed to initialize Xray API:", err)
 		return nil, nil, err
 	}
-	defer s.xrayAPI.Close()
+	defer s.trafficAPI.Close()
 
-	traffic, clientTraffic, err := s.xrayAPI.GetTraffic()
+	traffic, clientTraffic, err := s.trafficAPI.GetTraffic()
 	if err != nil {
 		logger.Debug("Failed to fetch Xray traffic:", err)
 		return nil, nil, err
+	}
+	// A restarted core can reuse this port between the family RPCs.
+	if currentXrayProcess() != process {
+		return nil, nil, errors.New("Xray process changed during traffic collection")
 	}
 	return traffic, clientTraffic, nil
 }
@@ -1564,7 +1597,6 @@ func (s *XrayService) RestartXray(isForce bool) error {
 	invalidateTuicRelayReadiness(xrayConfig)
 	process = xray.NewProcess(xrayConfig)
 	xrayState.replace(process)
-	s.xrayAPI.StatsLastValues = nil
 	err = process.Start()
 	if err != nil {
 		return err
@@ -1689,7 +1721,18 @@ func applyXrayHotDiff(hotAPI *xray.XrayAPI, diff *xray.HotDiff) bool {
 	// Removals first so changed handlers and port swaps never collide with
 	// the additions that follow.
 	for _, u := range diff.RemovedUsers {
-		if err := hotAPI.RemoveUser(u.Tag, u.Email); err != nil && !xray.IsMissingHandlerErr(err) {
+		var err error
+		if key, _ := u.User["publicKey"].(string); u.Protocol == string(model.WireGuard) && key != "" {
+			err = hotAPI.RemoveWireguardPeer(u.Tag, key)
+		} else if u.Protocol == string(model.WireGuard) {
+			err = hotAPI.RemoveWireguardUsers(u.Tag, u.Email)
+		} else {
+			err = hotAPI.RemoveUser(u.Tag, u.Email)
+			if xray.IsMissingHandlerErr(err) {
+				continue
+			}
+		}
+		if err != nil {
 			logger.Info("hot apply: remove user [", u.Email, "] from [", u.Tag, "] failed:", err)
 			return false
 		}
@@ -1745,7 +1788,7 @@ func persistHotConfig(process *xray.Process) {
 // already applied through the runtime API) replaces the existing user instead.
 func addUserReconciling(api *xray.XrayAPI, u xray.UserOp) error {
 	err := api.AddUser(u.Protocol, u.Tag, u.User)
-	if err == nil || !xray.IsUserExistsErr(err) {
+	if err == nil || u.Protocol == string(model.WireGuard) || !xray.IsUserExistsErr(err) {
 		return err
 	}
 	if delErr := api.RemoveUser(u.Tag, u.Email); delErr != nil && !xray.IsMissingHandlerErr(delErr) {
@@ -1812,6 +1855,15 @@ func (s *XrayService) SetToNeedRestart() {
 
 // SetToNeedReconcile schedules config reconciliation without forcing an unchanged core to restart.
 func (s *XrayService) SetToNeedReconcile() { isNeedXrayReconcile.Store(true) }
+
+// ReconcileNow applies a change at once instead of at the 30 s tick. A core that is
+// down only stays flagged: starting it is the tick's job.
+func (s *XrayService) ReconcileNow() {
+	s.SetToNeedReconcile()
+	if s.IsXrayRunning() {
+		s.ApplyPendingRestart()
+	}
+}
 
 // GetXrayAPIPort returns the port the local xray process is listening on
 // for its gRPC HandlerService, or 0 when xray isn't currently running.
