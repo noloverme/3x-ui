@@ -34,6 +34,7 @@ import (
 )
 
 type InboundService struct {
+	snapshotMerges  map[int]*nodeMergeCache
 	clientService   ClientService
 	fallbackService FallbackService
 	// FromNodeSync marks a master push: the row was validated where the operator
@@ -190,7 +191,41 @@ func normalizeInboundShareAddressColumns(tx *gorm.DB) error {
 
 // GetInbounds retrieves all inbounds for a specific user with client stats.
 func (s *InboundService) GetInbounds(userId int) ([]*model.Inbound, error) {
-	db := database.GetDB()
+	inbounds, err := s.getInboundsFromDB(database.GetDB(), userId)
+	if err != nil {
+		return nil, err
+	}
+	s.annotateLocalOriginGuid(inbounds)
+	return inbounds, nil
+}
+
+// InboundClientStatsOverLimit probes direct stats and eligible sibling counters
+// without fetching inbound settings or materializing stats.
+func (s *InboundService) InboundClientStatsOverLimit(userID, limit int) (bool, error) {
+	var count int
+	// Exact email matches include every row eligible for backfill. Case folding
+	// can only reduce the number actually appended by backfillClientStats.
+	err := database.GetDB().Raw(`
+		SELECT COUNT(*) FROM (
+			SELECT 1
+			FROM inbounds AS ib
+			JOIN client_traffics AS stats ON stats.inbound_id = ib.id
+			WHERE ib.user_id = ?
+			UNION ALL
+			SELECT 1
+			FROM inbounds AS ib
+			JOIN client_inbounds AS link ON link.inbound_id = ib.id
+			JOIN clients AS client ON client.id = link.client_id
+			JOIN client_traffics AS stats ON stats.email = client.email
+			WHERE ib.user_id = ? AND client.email <> ''
+				AND (stats.inbound_id <> ib.id OR stats.inbound_id IS NULL)
+			LIMIT ?
+		) AS candidate_stats
+	`, userID, userID, limit+1).Row().Scan(&count)
+	return count > limit, err
+}
+
+func (s *InboundService) getInboundsFromDB(db *gorm.DB, userId int) ([]*model.Inbound, error) {
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).Where("user_id = ?", userId).Order("id ASC").Find(&inbounds).Error
 	if err == nil {
@@ -201,7 +236,6 @@ func (s *InboundService) GetInbounds(userId int) ([]*model.Inbound, error) {
 	}
 	s.enrichClientStats(db, inbounds)
 	s.annotateFallbackParents(db, inbounds)
-	s.annotateLocalOriginGuid(inbounds)
 	return inbounds, nil
 }
 
