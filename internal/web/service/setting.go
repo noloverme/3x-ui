@@ -94,6 +94,7 @@ var defaultValueMap = map[string]string{
 	"subHwidRejectWithConfig":     "false",
 	"mcpEnable":                   "false",
 	"subHostSortMode":             "inbound-first",
+	"inboundListOrder":            "id",
 	"subCalendarExpireInclusive":  "false",
 	"subExpiredTemplate":          DefaultSubExpiredTemplate,
 	"subTrafficDepletedTemplate":  DefaultSubTrafficDepletedTemplate,
@@ -444,7 +445,7 @@ func getEnv(key, fallback string) string {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(model.Setting{}).Error; err != nil {
 			return err
 		}
@@ -454,7 +455,11 @@ func (s *SettingService) ResetSettings() error {
 			{Key: "subClashPath", Value: "/" + random.NumLower(16) + "/"},
 		}
 		return tx.Create(&paths).Error
-	})
+	}); err != nil {
+		return err
+	}
+	InvalidateSettingsCache()
+	return nil
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {
@@ -468,33 +473,46 @@ func (s *SettingService) getSetting(key string) (*model.Setting, error) {
 }
 
 func (s *SettingService) saveSetting(key string, value string) error {
-	setting, err := s.getSetting(key)
-	db := database.GetDB()
+	return saveSettingOn(database.GetDB(), key, value)
+}
+
+func saveSettingOn(db *gorm.DB, key string, value string) error {
+	var setting model.Setting
+	err := db.Where("key = ?", key).First(&setting).Error
 	if database.IsNotFound(err) {
-		return db.Create(&model.Setting{
+		if err := db.Create(&model.Setting{
 			Key:   key,
 			Value: value,
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+		InvalidateSettingKey(key)
+		return nil
 	} else if err != nil {
 		return err
 	}
 	setting.Key = key
 	setting.Value = value
-	return db.Save(setting).Error
+	if err := db.Save(&setting).Error; err != nil {
+		return err
+	}
+	InvalidateSettingKey(key)
+	return nil
 }
 
 func (s *SettingService) getString(key string) (string, error) {
-	setting, err := s.getSetting(key)
-	if database.IsNotFound(err) {
+	val, found, err := settingsCache.get(database.GetDB(), key)
+	if err != nil {
+		return "", err
+	}
+	if !found {
 		value, ok := defaultValueMap[key]
 		if !ok {
 			return "", common.NewErrorf("key <%v> not in defaultValueMap", key)
 		}
 		return value, nil
-	} else if err != nil {
-		return "", err
 	}
-	return setting.Value, nil
+	return val, nil
 }
 
 func (s *SettingService) setString(key string, value string) error {
@@ -872,6 +890,21 @@ func (s *SettingService) GetMcpEnable() (bool, error) {
 
 func (s *SettingService) GetSubHostSortMode() (string, error) {
 	return s.getString("subHostSortMode")
+}
+
+// GetInboundListOrder reads the panel's default inbound order, falling back
+// to id for unknown values so a stale setting cannot break the list.
+func (s *SettingService) GetInboundListOrder() (string, error) {
+	mode, err := s.getString("inboundListOrder")
+	if err != nil {
+		return "id", err
+	}
+	switch mode {
+	case "id", "remark", "port", "protocol", "subSortIndex":
+		return mode, nil
+	default:
+		return "id", nil
+	}
 }
 
 func (s *SettingService) GetSubCalendarExpireInclusive() (bool, error) {
@@ -1828,6 +1861,13 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	default:
 		return errors.New("subscription host sort mode must be inbound-first or hosts-first")
 	}
+	switch allSetting.InboundListOrder {
+	case "":
+		allSetting.InboundListOrder = "id"
+	case "id", "remark", "port", "protocol", "subSortIndex":
+	default:
+		return errors.New("inbound list order must be id, remark, port, protocol, or subSortIndex")
+	}
 	switch allSetting.SubProfileMode {
 	case "", SubProfileModeNone, SubProfileModeBuiltin, SubProfileModeCustom:
 		allSetting.SubProfileMode = effectiveSubProfileMode(allSetting.SubProfileMode, allSetting.SubProfileUrl)
@@ -1874,7 +1914,7 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	fields := reflect_util.GetFields(t)
 
 	db := database.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		var existing []*model.Setting
 		if err := tx.Find(&existing).Error; err != nil {
 			return err
@@ -1925,7 +1965,11 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	InvalidateSettingsCache()
+	return nil
 }
 
 func validateSubUserAgentRegexes(allSetting *entity.AllSetting) error {
@@ -2158,6 +2202,42 @@ func (s *SettingService) BuildSubURIBase(host string) string {
 	return fmt.Sprintf("%s://%s:%d", scheme, subDomain, subPort)
 }
 
+type PanelSubscriptionLinks struct {
+	Enable     bool
+	JSONEnable bool
+	URI        string
+	JSONURI    string
+}
+
+func (s *SettingService) GetPanelSubscriptionLinks(host string) (PanelSubscriptionLinks, error) {
+	var links PanelSubscriptionLinks
+	var err error
+	if links.Enable, err = s.GetSubEnable(); err != nil {
+		return links, err
+	}
+	if links.JSONEnable, err = s.GetSubJsonEnable(); err != nil {
+		return links, err
+	}
+	if links.URI, err = s.GetSubURI(); err != nil {
+		return links, err
+	}
+	if links.JSONURI, err = s.GetSubJsonURI(); err != nil {
+		return links, err
+	}
+	if (links.Enable && links.URI == "") || (links.JSONEnable && links.JSONURI == "") {
+		base := s.BuildSubURIBase(host)
+		if links.Enable && links.URI == "" {
+			path, _ := s.GetSubPath()
+			links.URI = base + path
+		}
+		if links.JSONEnable && links.JSONURI == "" {
+			path, _ := s.GetSubJsonPath()
+			links.JSONURI = base + path
+		}
+	}
+	return links, nil
+}
+
 func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 	type settingFunc func() (any, error)
 	settings := map[string]settingFunc{
@@ -2169,12 +2249,8 @@ func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 		"tgBotEnable":      func() (any, error) { return s.GetTgbotEnabled() },
 		"subThemeDir":      func() (any, error) { return s.GetSubThemeDir() },
 		"happLinkEnable":   func() (any, error) { return s.GetHappLinkEnable() },
-		"subEnable":        func() (any, error) { return s.GetSubEnable() },
-		"subJsonEnable":    func() (any, error) { return s.GetSubJsonEnable() },
 		"subClashEnable":   func() (any, error) { return s.GetSubClashEnable() },
 		"subTitle":         func() (any, error) { return s.GetSubTitle() },
-		"subURI":           func() (any, error) { return s.GetSubURI() },
-		"subJsonURI":       func() (any, error) { return s.GetSubJsonURI() },
 		"subClashURI":      func() (any, error) { return s.GetSubClashURI() },
 		"datepicker":       func() (any, error) { return s.GetDatepicker() },
 		"ipLimitEnable":    func() (any, error) { return s.GetIpLimitEnable() },
@@ -2195,39 +2271,18 @@ func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 		result[key] = value
 	}
 
-	subEnable := result["subEnable"].(bool)
-	subJsonEnable := false
-	if v, ok := result["subJsonEnable"]; ok {
-		if b, ok2 := v.(bool); ok2 {
-			subJsonEnable = b
-		}
+	links, err := s.GetPanelSubscriptionLinks(host)
+	if err != nil {
+		return "", err
 	}
-	subClashEnable := false
-	if v, ok := result["subClashEnable"]; ok {
-		if b, ok2 := v.(bool); ok2 {
-			subClashEnable = b
-		}
+	result["subEnable"] = links.Enable
+	result["subJsonEnable"] = links.JSONEnable
+	result["subURI"] = links.URI
+	result["subJsonURI"] = links.JSONURI
+	if result["subClashEnable"].(bool) && result["subClashURI"].(string) == "" {
+		path, _ := s.GetSubClashPath()
+		result["subClashURI"] = s.BuildSubURIBase(host) + path
 	}
-	if (subEnable && result["subURI"].(string) == "") || (subJsonEnable && result["subJsonURI"].(string) == "") || (subClashEnable && result["subClashURI"].(string) == "") {
-		subURI := s.BuildSubURIBase(host)
-		subTitle, _ := s.GetSubTitle()
-		subPath, _ := s.GetSubPath()
-		subJsonPath, _ := s.GetSubJsonPath()
-		subClashPath, _ := s.GetSubClashPath()
-		if subEnable && result["subURI"].(string) == "" {
-			result["subURI"] = subURI + subPath
-		}
-		if result["subTitle"].(string) == "" {
-			result["subTitle"] = subTitle
-		}
-		if subJsonEnable && result["subJsonURI"].(string) == "" {
-			result["subJsonURI"] = subURI + subJsonPath
-		}
-		if subClashEnable && result["subClashURI"].(string) == "" {
-			result["subClashURI"] = subURI + subClashPath
-		}
-	}
-
 	return result, nil
 }
 

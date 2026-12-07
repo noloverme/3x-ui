@@ -11,11 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
@@ -26,6 +29,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/util/netsafe"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/snapshotdiag"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -52,7 +56,19 @@ const errBodyDiagBytes = 8 << 10 // 8 KiB
 // errRemoteResponseTooLarge is returned when a node response exceeds the cap.
 var errRemoteResponseTooLarge = errors.New("remote response exceeds size limit")
 
-var errRemoteInboundNotFound = errors.New("remote inbound not found")
+var (
+	errRemoteInboundNotFound    = errors.New("remote inbound not found")
+	errLegacyDeleteNeedsUpgrade = errors.New("legacy node reports client missing from storage; upgrade the node to verify runtime deletion")
+)
+
+// ErrNodeDeleteOriginalUnknown identifies a present record that cannot be bound without original evidence.
+var ErrNodeDeleteOriginalUnknown = errors.New("original client identity unavailable; verify the original record before any manual cleanup")
+
+// ErrNodeDeleteBindingMismatch identifies a receiver record that differs from the original.
+var ErrNodeDeleteBindingMismatch = errors.New("receiver identity differs from the queued deletion; verify desired state before repair")
+
+// ErrMigratedDeleteNeedsBoundPeer prevents unguarded replay of a pre-upgrade queue entry.
+var ErrMigratedDeleteNeedsBoundPeer = errors.New("migrated client deletion needs a binding-capable receiver; upgrade the node to verify or recover it")
 
 // readCappedBody reads all of r but rejects bodies larger than limit, returning
 // errRemoteResponseTooLarge. It reads at most limit+1 bytes so a body of exactly
@@ -73,6 +89,7 @@ type envelope struct {
 	Success bool            `json:"success"`
 	Msg     string          `json:"msg"`
 	Obj     json.RawMessage `json:"obj"`
+	caps    []string
 }
 
 type remoteHTTPError struct {
@@ -88,12 +105,36 @@ type remoteAPIError struct{ msg string }
 
 func (e *remoteAPIError) Error() string { return "remote: " + e.msg }
 
+type remoteRequestError struct{ error }
+
+func (e *remoteRequestError) Unwrap() error { return e.error }
+
+type remoteInterruptedError struct{ error }
+
+func (e *remoteInterruptedError) Unwrap() error { return e.error }
+
+func remoteIOError(err error) error {
+	var network net.Error
+	var dns *net.DNSError
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		(errors.As(err, &network) && network.Timeout()) || (errors.As(err, &dns) && dns.IsTemporary) {
+		return &remoteInterruptedError{err}
+	}
+	return err
+}
+
 type Remote struct {
 	node *model.Node
 
 	mu             sync.RWMutex
 	remoteIDByTag  map[string]int
 	adoptedAliases map[string]string
+	catalogFlight  *inboundCatalogFlight
+	catalogVersion uint64
 	// pushedFP holds the fingerprint of the last inbound wire payload successfully
 	// pushed, keyed by panel-side tag, so reconcile can skip re-sending an
 	// unchanged inbound. Guarded by mu; dropped with the Remote on node config change.
@@ -103,11 +144,13 @@ type Remote struct {
 	// it, so they keep receiving plain bodies (mixed-version safe).
 	supportsZstd             bool
 	snapshotGate             chan struct{}
-	snapshotCapsEpoch        uint64
-	snapshotSeenCapsEpoch    uint64
+	snapshotEpochs           snapshotEpochs
+	snapshotSeenEpochs       snapshotEpochs
 	snapshotRevision         string
 	snapshotGeneration       uint64
 	snapshotUnsupportedUntil time.Time
+	snapshotBudgetSteps      atomic.Uint32
+	snapshotFastSuccesses    uint8
 	snapshotStructure        *NodeSnapshotStructure
 	snapshotClients          map[int]snapshotClientIdentity
 	// nodeCaps is nil until the first response, even if that response advertises no capabilities.
@@ -123,12 +166,12 @@ type Remote struct {
 }
 
 type RemoteInboundOption struct {
-	Id       int            `json:"id"`
-	Tag      string         `json:"tag"`
-	Remark   string         `json:"remark"`
-	Listen   string         `json:"listen"`
-	Protocol model.Protocol `json:"protocol"`
-	Port     int            `json:"port"`
+	Id       int            `json:"id" example:"7"`
+	Tag      string         `json:"tag" example:"in-443"`
+	Remark   string         `json:"remark" example:"VLESS-443"`
+	Listen   string         `json:"listen" example:"127.0.0.1"`
+	Protocol model.Protocol `json:"protocol" example:"vless"`
+	Port     int            `json:"port" example:"443"`
 }
 
 func NewRemote(n *model.Node, r NodeEgressResolver) *Remote {
@@ -153,11 +196,15 @@ func (r *Remote) nodeSupportsZstd() bool {
 // recordCaps learns the node's capabilities from a response header so later
 // pushes can use the negotiated envelope.
 func (r *Remote) recordCaps(h http.Header) {
-	caps := strings.Split(h.Get(wirecodec.CapsHeader), ",")
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.recordCapsLocked(strings.Split(h.Get(wirecodec.CapsHeader), ","))
+}
+
+func (r *Remote) recordCapsLocked(caps []string) {
 	if slices.Contains(caps, wirecodec.CapTrafficSnapshot) != slices.Contains(r.nodeCaps, wirecodec.CapTrafficSnapshot) {
-		r.snapshotCapsEpoch++
+		r.snapshotEpochs.capability++
+		r.snapshotBudgetSteps.Store(0)
 	}
 	r.nodeCaps = caps
 	if slices.Contains(caps, wirecodec.CapZstd) {
@@ -190,7 +237,7 @@ func (r *Remote) nodeSupports(ctx context.Context, capability string) (bool, err
 	caps := r.nodeCaps
 	r.mu.RUnlock()
 	if caps == nil {
-		if err := r.refreshRemoteIDs(ctx); err != nil {
+		if _, err := r.loadInboundCatalog(ctx, ""); err != nil {
 			return false, err
 		}
 		r.mu.RLock()
@@ -313,6 +360,18 @@ func (r *Remote) baseURL() (string, error) {
 }
 
 func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelope, error) {
+	return r.doWithTimeout(ctx, method, path, body, remoteHTTPTimeout)
+}
+
+func (r *Remote) doWithTimeout(ctx context.Context, method, path string, body any, timeout time.Duration) (*envelope, error) {
+	return r.doScopedRequest(ctx, method, path, body, timeout, false)
+}
+
+func (r *Remote) doRequest(ctx context.Context, method, path string, body any, refuseRedirects bool) (*envelope, error) {
+	return r.doScopedRequest(ctx, method, path, body, remoteHTTPTimeout, refuseRedirects)
+}
+
+func (r *Remote) doScopedRequest(ctx context.Context, method, path string, body any, timeout time.Duration, refuseRedirects bool) (*envelope, error) {
 	// mtls nodes authenticate via the client certificate, so a bearer token is
 	// optional for them; every other mode still requires one.
 	if r.node.ApiToken == "" && r.node.TlsVerifyMode != "mtls" {
@@ -363,7 +422,7 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 		reqBody = bytes.NewReader(bodyBytes)
 	}
 
-	cctx, cancel := context.WithTimeout(netsafe.ContextWithAllowPrivate(ctx, r.node.AllowPrivateAddress), remoteHTTPTimeout)
+	cctx, cancel := context.WithTimeout(netsafe.ContextWithAllowPrivate(ctx, r.node.AllowPrivateAddress), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, method, target, reqBody)
 	if err != nil {
@@ -392,12 +451,50 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+	if timeout > remoteHTTPTimeout || refuseRedirects {
+		scoped := *client
+		if timeout > remoteHTTPTimeout {
+			scoped.Timeout = timeout
+		}
+		if refuseRedirects {
+			scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		}
+		client = &scoped
 	}
+	started := time.Now()
+	var diagnostic *snapshotdiag.Attempt
+	compactSnapshot := strings.HasPrefix(path, "panel/api/inbounds/trafficSnapshot?")
+	if compactSnapshot {
+		diagnostic = snapshotdiag.From(ctx)
+	}
+	if diagnostic != nil {
+		diagnostic.Stage = "headers"
+		if diagnostic.Selected {
+			diagnostic.Requested = true
+			req.Header.Set(snapshotdiag.Header, diagnostic.Traceparent())
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				diagnostic.Connection.Store(int64(snapshotdiag.Measure(time.Since(started))))
+			},
+			GotFirstResponseByte: func() { diagnostic.FirstByte.Store(int64(snapshotdiag.Measure(time.Since(started)))) },
+		}))
+	}
+	resp, err := client.Do(req)
+	if diagnostic != nil {
+		diagnostic.Headers = snapshotdiag.Measure(time.Since(started))
+	}
+	if err != nil {
+		return nil, &remoteRequestError{fmt.Errorf("%s %s: %w", method, path, remoteIOError(err))}
+	}
+	headersAt := time.Now()
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
+	if diagnostic != nil && diagnostic.Requested {
+		diagnostic.Acknowledged = resp.Header.Get(snapshotdiag.Header) == diagnostic.Traceparent()
+	}
+	// Only a validated compact response may replace its capability evidence.
+	// A proxy's interrupted 200 can omit the header while the peer remains warm.
+	if resp.StatusCode == http.StatusOK && !compactSnapshot {
 		r.recordCaps(resp.Header)
 	}
 
@@ -405,6 +502,9 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 	// body is never used beyond a short diagnostic, so don't let a node force us
 	// to buffer a large body just to return an HTTP error.
 	if resp.StatusCode != http.StatusOK {
+		if diagnostic != nil {
+			diagnostic.Stage = "status"
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyDiagBytes))
 		if msg := bytes.TrimSpace(snippet); len(msg) > 0 {
 			// %q quotes/escapes the untrusted node body so control characters or
@@ -421,18 +521,38 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 		return nil, fmt.Errorf("%s %s: %w (content-length %d, cap %d)", method, path, errRemoteResponseTooLarge, resp.ContentLength, maxRemoteResponseBytes)
 	}
 
-	raw, err := readCappedBody(resp.Body, maxRemoteResponseBytes)
+	var reader io.Reader = resp.Body
+	if diagnostic != nil {
+		diagnostic.Stage = "body"
+		reader = &snapshotBodyReader{Reader: reader, bytes: &diagnostic.Bytes}
+	}
+	raw, err := readCappedBody(reader, maxRemoteResponseBytes)
+	if diagnostic != nil {
+		diagnostic.Body = snapshotdiag.Measure(time.Since(headersAt))
+	}
 	if err != nil {
 		if errors.Is(err, errRemoteResponseTooLarge) {
 			return nil, fmt.Errorf("%s %s: %w (cap %d bytes)", method, path, err, maxRemoteResponseBytes)
 		}
-		return nil, fmt.Errorf("read body: %w", err)
+		return nil, fmt.Errorf("read body: %w", remoteIOError(err))
 	}
+	bodyAt := time.Now()
 
+	if diagnostic != nil {
+		diagnostic.Stage = "envelope"
+		if err := ctx.Err(); err != nil {
+			return nil, &remoteInterruptedError{err}
+		}
+	}
 	var env envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
+	err = json.Unmarshal(raw, &env)
+	if diagnostic != nil {
+		diagnostic.Envelope = snapshotdiag.Measure(time.Since(bodyAt))
+	}
+	if err != nil {
 		return nil, fmt.Errorf("decode envelope: %w", err)
 	}
+	env.caps = strings.Split(resp.Header.Get(wirecodec.CapsHeader), ",")
 	if !env.Success {
 		env.Msg = truncateNodeMessage(env.Msg)
 		return &env, &remoteAPIError{msg: env.Msg}
@@ -440,11 +560,22 @@ func (r *Remote) do(ctx context.Context, method, path string, body any) (*envelo
 	return &env, nil
 }
 
+type snapshotBodyReader struct {
+	io.Reader
+	bytes *int
+}
+
+func (r *snapshotBodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	*r.bytes += n
+	return n, err
+}
+
 func (r *Remote) resolveRemoteID(ctx context.Context, tag string) (int, error) {
 	if id, ok := r.cacheGetTag(tag); ok {
 		return id, nil
 	}
-	if err := r.refreshRemoteIDs(ctx); err != nil {
+	if _, err := r.loadInboundCatalog(ctx, tag); err != nil {
 		return 0, err
 	}
 	if id, ok := r.cacheGetTag(tag); ok {
@@ -473,27 +604,37 @@ func stripNodeInboundTagPrefix(nodeID int, tag string) string {
 // that lives on only one of the two panels: the node may carry the bare tag
 // while the central panel stores the prefixed form, or vice versa.
 func (r *Remote) cacheGetTag(tag string) (int, bool) {
-	if id, ok := r.cacheGet(tag); ok {
-		return id, true
-	}
-	prefix := nodeInboundTagPrefix(r.node.Id)
-	if stripped, found := strings.CutPrefix(tag, prefix); found {
-		return r.cacheGet(stripped)
-	}
-	return r.cacheGet(prefix + tag)
-}
-
-func (r *Remote) cacheGet(tag string) (int, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	id, ok := r.remoteIDByTag[tag]
+	return r.cachedTagID(tag)
+}
+
+// cachedTagID requires r.mu to be held.
+func (r *Remote) cachedTagID(tag string) (int, bool) {
+	return lookupRemoteTag(r.remoteIDByTag, tag, nodeInboundTagPrefix(r.node.Id))
+}
+
+func lookupRemoteTag(ids map[string]int, tag, prefix string) (int, bool) {
+	if id, ok := ids[tag]; ok {
+		return id, true
+	}
+	if stripped, found := strings.CutPrefix(tag, prefix); found {
+		id, ok := ids[stripped]
+		return id, ok
+	}
+	id, ok := ids[prefix+tag]
 	return id, ok
 }
 
 func (r *Remote) cacheSet(tag string, id int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	previous, known := r.cachedTagID(tag)
 	r.remoteIDByTag[tag] = id
+	// Settings-only pushes do not supersede the catalog's ID mapping.
+	if !known || previous != id {
+		r.catalogVersion++
+	}
 }
 
 func (r *Remote) cacheDel(tag string) {
@@ -501,19 +642,11 @@ func (r *Remote) cacheDel(tag string) {
 	defer r.mu.Unlock()
 	delete(r.remoteIDByTag, tag)
 	delete(r.pushedFP, tag)
-}
-
-// forgetTag drops every tag form cacheGetTag would match, once the node reports
-// none of them, so the next resolve re-reads the node instead of a deleted id.
-func (r *Remote) forgetTag(tag string) {
-	prefix := nodeInboundTagPrefix(r.node.Id)
-	bare := strings.TrimPrefix(tag, prefix)
-	r.cacheDel(bare)
-	r.cacheDel(prefix + bare)
+	r.catalogVersion++
 }
 
 func (r *Remote) ListRemoteTags(ctx context.Context) ([]string, error) {
-	if err := r.refreshRemoteIDs(ctx); err != nil {
+	if _, err := r.loadInboundCatalog(ctx, ""); err != nil {
 		return nil, err
 	}
 	r.mu.RLock()
@@ -526,52 +659,8 @@ func (r *Remote) ListRemoteTags(ctx context.Context) ([]string, error) {
 }
 
 func (r *Remote) ListInboundOptions(ctx context.Context) ([]RemoteInboundOption, error) {
-	env, err := r.do(ctx, http.MethodGet, "panel/api/inbounds/list", nil)
-	if err != nil {
-		return nil, err
-	}
-	list, err := json_util.DecodeCappedList[RemoteInboundOption](env.Obj, maxNodeInbounds)
-	if err != nil {
-		return nil, fmt.Errorf("decode inbound list: %w", err)
-	}
-	return list, nil
-}
-
-func (r *Remote) refreshRemoteIDs(ctx context.Context) error {
-	env, err := r.do(ctx, http.MethodGet, "panel/api/inbounds/list", nil)
-	if err != nil {
-		return err
-	}
-	list, err := json_util.DecodeCappedList[struct {
-		Id  int    `json:"id"`
-		Tag string `json:"tag"`
-	}](env.Obj, maxNodeInbounds)
-	if err != nil {
-		return fmt.Errorf("decode inbound list: %w", err)
-	}
-	next := make(map[string]int, len(list))
-	for _, ib := range list {
-		if ib.Tag == "" {
-			continue
-		}
-		next[ib.Tag] = ib.Id
-	}
-	r.mu.Lock()
-	// A rebuild sees only node-reported tags, so the adopted aliases must be
-	// re-applied or a later op on an adopted inbound re-creates it as a duplicate.
-	for centralTag, nodeTag := range r.adoptedAliases {
-		// A tag the node reports itself is authoritative; the alias only fills
-		// the gap left for a central tag the node knows under another name.
-		if _, reported := next[centralTag]; reported {
-			continue
-		}
-		if id, ok := next[nodeTag]; ok {
-			next[centralTag] = id
-		}
-	}
-	r.remoteIDByTag = next
-	r.mu.Unlock()
-	return nil
+	list, err := r.loadInboundCatalog(ctx, "")
+	return slices.Clone(list), err
 }
 
 func (r *Remote) AddInbound(ctx context.Context, ib *model.Inbound) error {
@@ -644,22 +733,43 @@ func (r *Remote) SetInboundSubSortIndex(ctx context.Context, ib *model.Inbound, 
 	return err
 }
 
+func (r *Remote) SupportsScopedInboundRemark(ctx context.Context) (bool, error) {
+	return r.nodeSupports(ctx, wirecodec.CapScopedInboundRemark)
+}
+
+// A distinct route prevents a downgraded peer from ignoring the fence and
+// applying an ordinary inbound replacement.
+func (r *Remote) ReconcileInboundRemark(ctx context.Context, target RemoteInboundOption, remark string, emails []string) error {
+	payload := url.Values{"tag": {target.Tag}, "remark": {remark}, "deleteFenceEmail": emails}
+	env, err := r.do(ctx, http.MethodPost, "panel/api/inbounds/"+strconv.Itoa(target.Id)+"/guardedRemark", payload)
+	if err != nil && env != nil {
+		var result struct {
+			Blocked bool `json:"deleteFenceBlocked"`
+		}
+		if json.Unmarshal(env.Obj, &result) == nil && result.Blocked {
+			return nil
+		}
+	}
+	return err
+}
+
 // ReconcileInbound pushes ib only when its wire payload differs from the last
 // successful push, or when the node no longer reports the tag (existsOnNode
 // false) — a node that dropped/restarted must still be re-seeded. Returns
 // whether a push actually happened. This turns a full-fleet reconcile from "send
 // every inbound's full settings" into "send only what changed".
 func (r *Remote) ReconcileInbound(ctx context.Context, ib *model.Inbound, existsOnNode bool) (bool, error) {
+	if !existsOnNode {
+		r.ForgetInbound(ib.Tag)
+		err := r.AddInbound(ctx, ib)
+		return err == nil, err
+	}
 	fp := wireFingerprint(wireInbound(ib, r.node.Id))
-	if existsOnNode {
-		r.mu.RLock()
-		prev, ok := r.pushedFP[ib.Tag]
-		r.mu.RUnlock()
-		if ok && prev.fingerprint == fp {
-			return false, nil
-		}
-	} else {
-		r.forgetTag(ib.Tag)
+	r.mu.RLock()
+	prev, ok := r.pushedFP[ib.Tag]
+	r.mu.RUnlock()
+	if ok && prev.fingerprint == fp {
+		return false, nil
 	}
 	if err := r.UpdateInbound(ctx, ib, ib); err != nil {
 		return false, err
@@ -700,14 +810,22 @@ func (r *Remote) ForgetInbound(tag string) {
 	bare := strings.TrimPrefix(tag, prefix)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, t := range []string{bare, prefix + bare} {
-		if alias, ok := r.adoptedAliases[t]; ok {
-			delete(r.remoteIDByTag, alias)
-			delete(r.adoptedAliases, t)
+	forget := func(t string) {
+		t = strings.TrimPrefix(t, prefix)
+		for _, form := range []string{t, prefix + t} {
+			delete(r.remoteIDByTag, form)
+			delete(r.pushedFP, form)
 		}
-		delete(r.remoteIDByTag, t)
-		delete(r.pushedFP, t)
 	}
+	for central, nodeTag := range r.adoptedAliases {
+		if strings.TrimPrefix(central, prefix) == bare || strings.TrimPrefix(nodeTag, prefix) == bare {
+			forget(central)
+			forget(nodeTag)
+			delete(r.adoptedAliases, central)
+		}
+	}
+	forget(bare)
+	r.catalogVersion++
 }
 
 // AdoptInboundAlias records a deployed alias without mutating either panel.
@@ -718,6 +836,7 @@ func (r *Remote) AdoptInboundAlias(ib *model.Inbound, remote RemoteInboundOption
 	r.remoteIDByTag[remote.Tag] = remote.Id
 	r.remoteIDByTag[ib.Tag] = remote.Id
 	r.adoptedAliases[ib.Tag] = remote.Tag
+	r.catalogVersion++
 	r.pushedFP[ib.Tag] = state
 	r.mu.Unlock()
 }
@@ -738,13 +857,21 @@ func (r *Remote) AdoptedInboundAliases() []string {
 // node held the exact pre-edit state; otherwise the stale fingerprint stays and
 // the next reconcile re-sends the full inbound.
 func (r *Remote) AdvancePushedInbound(prevIb, ib *model.Inbound) {
+	r.PreparePushedInboundAdvance(prevIb, ib)()
+}
+
+// PreparePushedInboundAdvance keeps large settings blobs out of pending client batches.
+func (r *Remote) PreparePushedInboundAdvance(prevIb, ib *model.Inbound) func() {
+	tag := ib.Tag
 	prevFP := wireFingerprint(wireInbound(prevIb, r.node.Id))
 	next := stampPushedInbound(ib, r.node.Id)
-	r.mu.Lock()
-	if r.pushedFP[ib.Tag].fingerprint == prevFP {
-		r.pushedFP[ib.Tag] = next
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.pushedFP[tag].fingerprint == prevFP {
+			r.pushedFP[tag] = next
+		}
 	}
-	r.mu.Unlock()
 }
 
 type pushedInboundClient struct {
@@ -813,12 +940,59 @@ func (r *Remote) AddClient(ctx context.Context, ib *model.Inbound, client model.
 	if err != nil {
 		return ClientApplyResult{}, fmt.Errorf("remote AddClient: resolve tag %q: %w", ib.Tag, err)
 	}
-	payload := map[string]any{
-		"client":     client,
-		"inboundIds": []int{id},
+	return remoteClientApplyResult(r.postClientAdd(ctx, []int{id}, client))
+}
+
+// AddClientGroup returns the subset of tags acknowledged by one existing add RPC.
+func (r *Remote) AddClientGroup(ctx context.Context, tags []string, client json.RawMessage) (ClientApplyResult, []bool, error) {
+	var refreshErr error
+	for _, tag := range tags {
+		if id, ok := r.cacheGetTag(tag); !ok || id <= 0 {
+			_, refreshErr = r.loadInboundCatalog(ctx, "")
+			break
+		}
 	}
-	env, err := r.do(ctx, http.MethodPost, "panel/api/clients/add", payload)
-	return remoteClientApplyResult(env, err)
+	ids := make([]int, 0, len(tags))
+	acknowledged := make([]bool, len(tags))
+	seen := make(map[int]struct{}, len(tags))
+	var missing []error
+	r.mu.RLock()
+	for i, tag := range tags {
+		id, ok := r.cachedTagID(tag)
+		if !ok || id <= 0 {
+			missing = append(missing, fmt.Errorf("%w: tag %q on node %s", errRemoteInboundNotFound, tag, r.node.Name))
+			continue
+		}
+		acknowledged[i] = true
+		if _, duplicate := seen[id]; !duplicate {
+			ids = append(ids, id)
+			seen[id] = struct{}{}
+		}
+	}
+	r.mu.RUnlock()
+	unresolved := errors.Join(refreshErr, errors.Join(missing...))
+	if len(ids) == 0 {
+		return ClientApplyResult{}, nil, unresolved
+	}
+	env, err := r.postClientAdd(ctx, ids, client)
+	if err != nil {
+		return ClientApplyResult{}, nil, errors.Join(err, unresolved)
+	}
+	var ack struct {
+		NodePending bool `json:"nodePending"`
+	}
+	// Legacy success replies omit obj or send null.
+	if len(env.Obj) != 0 {
+		if err := json.Unmarshal(env.Obj, &ack); err != nil {
+			return ClientApplyResult{}, nil, errors.Join(fmt.Errorf("decode grouped client add acknowledgment: %w", err), unresolved)
+		}
+	}
+	return ClientApplyResult{DownstreamPending: ack.NodePending}, acknowledged, unresolved
+}
+
+func (r *Remote) postClientAdd(ctx context.Context, ids []int, client any) (*envelope, error) {
+	payload := map[string]any{"client": client, "inboundIds": ids}
+	return r.do(ctx, http.MethodPost, "panel/api/clients/add", payload)
 }
 
 func (r *Remote) DeleteUser(ctx context.Context, ib *model.Inbound, email string) (ClientApplyResult, error) {
@@ -846,24 +1020,133 @@ func (r *Remote) DeleteUser(ctx context.Context, ib *model.Inbound, email string
 }
 
 func (r *Remote) DeleteClient(ctx context.Context, email string) (ClientApplyResult, error) {
+	return r.deleteClient(ctx, email, false)
+}
+
+// DeleteLegacyClient is used after the receiver has advertised the legacy contract.
+func (r *Remote) DeleteLegacyClient(ctx context.Context, email string) (ClientApplyResult, error) {
+	return r.deleteClient(ctx, email, true)
+}
+
+func (r *Remote) deleteClient(ctx context.Context, email string, legacyOnly bool) (ClientApplyResult, error) {
 	if email == "" {
 		return ClientApplyResult{}, nil
 	}
-	env, err := r.do(ctx, http.MethodPost,
-		"panel/api/clients/del/"+url.PathEscape(email), nil)
-	r.forgetPushedClient(email)
-	if err == nil {
-		return remoteClientApplyResult(env, nil)
+	path := "panel/api/clients/del/" + url.PathEscape(email) + "?deleteOutcome=1"
+	if email == "." || email == ".." {
+		path = "panel/api/clients/del?deleteOutcome=1&email=" + url.QueryEscape(email)
 	}
-	var apiErr *remoteAPIError
-	if errors.As(err, &apiErr) {
-		absent := fmt.Sprintf("client %q not found in any inbound or client record", email)
-		message := strings.TrimSpace(apiErr.msg)
-		if message == absent || strings.HasSuffix(message, " ("+absent+")") {
+	if legacyOnly {
+		path += "&legacyOnly=1"
+	}
+	env, err := r.do(ctx, http.MethodPost, path, nil)
+	r.forgetPushedClient(email)
+	if err != nil {
+		var apiErr *remoteAPIError
+		if env != nil && !slices.Contains(env.caps, wirecodec.CapClientDeleteOutcome) && errors.As(err, &apiErr) {
+			absent := fmt.Sprintf("client %q not found in any inbound or client record", email)
+			message := strings.TrimSpace(apiErr.msg)
+			if message == absent || strings.HasSuffix(message, " ("+absent+")") || strings.HasSuffix(message, " ("+absent+"\n)") {
+				return ClientApplyResult{}, errLegacyDeleteNeedsUpgrade
+			}
+		}
+		return ClientApplyResult{}, err
+	}
+	return decodeClientDeleteOutcome(env, false)
+}
+
+// ClientDeleteFailure reports a queue diagnostic without paths, email addresses or peer-supplied text.
+func ClientDeleteFailure(err error) string {
+	var httpErr *remoteHTTPError
+	var pending DeletePendingReason
+	switch {
+	case errors.Is(err, ErrNodeDeleteOriginalUnknown):
+		return ErrNodeDeleteOriginalUnknown.Error()
+	case errors.Is(err, ErrNodeDeleteBindingMismatch):
+		return ErrNodeDeleteBindingMismatch.Error()
+	case errors.Is(err, ErrMigratedDeleteNeedsBoundPeer):
+		return ErrMigratedDeleteNeedsBoundPeer.Error()
+	case errors.Is(err, errLegacyDeleteNeedsUpgrade):
+		return errLegacyDeleteNeedsUpgrade.Error()
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "client delete request canceled or timed out"
+	case errors.As(err, &httpErr):
+		return fmt.Sprintf("client delete request received HTTP %d", httpErr.code)
+	case errors.As(err, &pending):
+		return pending.Error()
+	default:
+		return "client delete not yet confirmed by the receiver"
+	}
+}
+
+func (r *Remote) SupportsBoundClientDelete(ctx context.Context) (bool, error) {
+	return r.nodeSupports(ctx, wirecodec.CapBoundClientDelete)
+}
+
+// BindClientDelete resolves the expected identity before the first destructive request.
+func (r *Remote) BindClientDelete(ctx context.Context, email, identity string) (int, string, error) {
+	query := url.Values{"email": {email}, "deleteBinding": {identity}}
+	env, err := r.do(ctx, http.MethodGet, "panel/api/clients/get?"+query.Encode(), nil)
+	if err != nil {
+		var result struct {
+			State string `json:"deleteBindingState"`
+		}
+		if env != nil && slices.Contains(env.caps, wirecodec.CapBoundClientDelete) && json.Unmarshal(env.Obj, &result) == nil {
+			if identity == "" && result.State == "original_identity_unavailable" {
+				return 0, "", ErrNodeDeleteOriginalUnknown
+			}
+			if identity != "" && result.State == "receiver_identity_mismatch" {
+				return 0, "", ErrNodeDeleteBindingMismatch
+			}
+		}
+		return 0, "", err
+	}
+	var ack struct {
+		RecordID *int   `json:"deleteRecordId"`
+		Version  string `json:"deleteVersion"`
+	}
+	if !slices.Contains(env.caps, wirecodec.CapBoundClientDelete) || json.Unmarshal(env.Obj, &ack) != nil ||
+		ack.RecordID == nil || *ack.RecordID < 0 || (*ack.RecordID > 0 && (identity == "" || len(ack.Version) != 64)) {
+		return 0, "", errors.New("invalid node client deletion binding")
+	}
+	return *ack.RecordID, ack.Version, nil
+}
+
+func (r *Remote) DeleteBoundClient(ctx context.Context, email, identity string, recordID int) (ClientApplyResult, error) {
+	query := url.Values{"email": {email}, "identity": {identity}, "recordId": {strconv.Itoa(recordID)}}
+	// The method distinguishes guarded requests even if the peer is downgraded.
+	env, err := r.do(ctx, http.MethodDelete, "panel/api/clients/del?"+query.Encode(), nil)
+	r.forgetPushedClient(email)
+	if err != nil {
+		return ClientApplyResult{}, err
+	}
+	return decodeClientDeleteOutcome(env, true)
+}
+
+func decodeClientDeleteOutcome(env *envelope, requireTyped bool) (ClientApplyResult, error) {
+	var result struct {
+		NodePending bool                `json:"nodePending"`
+		Outcome     json.RawMessage     `json:"deleteOutcome"`
+		Reason      DeletePendingReason `json:"deletePendingReason"`
+	}
+	if len(env.Obj) != 0 {
+		if err := json.Unmarshal(env.Obj, &result); err != nil {
+			return ClientApplyResult{}, fmt.Errorf("decode client deletion result: %w", err)
+		}
+	}
+	if !requireTyped && result.Outcome == nil && !slices.Contains(env.caps, wirecodec.CapClientDeleteOutcome) {
+		// Legacy success means the receiver accepted the write. Older peers do not verify runtime state.
+		return ClientApplyResult{DownstreamPending: result.NodePending}, nil
+	}
+	switch string(result.Outcome) {
+	case `"pending"`:
+		return ClientApplyResult{DownstreamPending: true, DeletePendingReason: result.Reason}, nil
+	case `"applied"`, `"verified_absent"`:
+		if !result.NodePending {
 			return ClientApplyResult{}, nil
 		}
 	}
-	return ClientApplyResult{}, err
+	return ClientApplyResult{}, errors.New("invalid node client deletion outcome")
 }
 
 func (r *Remote) UpdateUser(ctx context.Context, ib *model.Inbound, oldEmail string, payload model.Client) (ClientApplyResult, error) {
@@ -883,6 +1166,59 @@ func (r *Remote) UpdateUser(ctx context.Context, ib *model.Inbound, oldEmail str
 func (r *Remote) RestartXray(ctx context.Context) error {
 	_, err := r.do(ctx, http.MethodPost, "panel/api/server/restartXrayService", nil)
 	return err
+}
+
+// SupportsDepletionCutoff distinguishes replay-safe receivers from legacy peers.
+func (r *Remote) SupportsDepletionCutoff(ctx context.Context, recheckLegacy bool) (bool, error) {
+	supported, err := r.nodeSupports(ctx, wirecodec.CapDepletionCutoff)
+	if err != nil || supported || !recheckLegacy {
+		return supported, err
+	}
+	if _, err := r.loadInboundCatalog(ctx, ""); err != nil {
+		return false, err
+	}
+	return r.nodeSupports(ctx, wirecodec.CapDepletionCutoff)
+}
+
+// ConfirmDepletionCutoff uses a separate route so a downgraded peer cannot
+// interpret a retry as an unconditional restart.
+func (r *Remote) ConfirmDepletionCutoff(ctx context.Context, guid string, emails []string) error {
+	_, err := r.doRequest(ctx, http.MethodPost, "panel/api/server/dropDepletedSessions", struct {
+		Guid   string   `json:"guid"`
+		Emails []string `json:"emails"`
+	}{Guid: guid, Emails: emails}, true)
+	return err
+}
+
+// TryLegacyDepletionCutoff forces one whole-core cutoff for unupgraded receivers.
+func (r *Remote) TryLegacyDepletionCutoff(ctx context.Context) (mayHaveDispatched bool, err error) {
+	var acquired, mayHaveWritten atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		// With a non-idempotent POST and no redirects, another attempt follows a known transport rejection.
+		GetConn: func(string) {
+			acquired.Store(false)
+			mayHaveWritten.Store(false)
+		},
+		GotConn:      func(httptrace.GotConnInfo) { acquired.Store(true) },
+		WroteHeaders: func() { mayHaveWritten.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				mayHaveWritten.Store(true)
+			}
+		},
+		GotFirstResponseByte: func() { mayHaveWritten.Store(true) },
+	})
+	_, err = r.doRequest(ctx, http.MethodPost, "panel/api/server/restartXrayService", nil, true)
+	if err == nil {
+		return true, nil
+	}
+	var statusErr *remoteHTTPError
+	if errors.As(err, &statusErr) {
+		return statusErr.code != http.StatusUnauthorized && statusErr.code != http.StatusForbidden, err
+	}
+	// Cancellation can race a still-running transport write.
+	interrupted := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return mayHaveWritten.Load() || (interrupted && acquired.Load()), err
 }
 
 func (r *Remote) RestartPanel(ctx context.Context) error {
@@ -979,11 +1315,11 @@ type TrafficSnapshot struct {
 	// the per-GUID endpoint — OnlineEmails is the fallback then.
 	OnlineTree map[string][]string
 	// ActiveInboundTree is the GUID-keyed subtree of inbound tags that carried
-	// traffic within the node's online grace window. Empty when the node is an
-	// old build without the endpoint; the master then falls back to email-only
-	// online attribution for that node.
-	ActiveInboundTree map[string][]string
-	LastOnlineMap     map[string]int64
+	// traffic within the node's online grace window. Missing keys carry no
+	// per-inbound attribution; an empty slice is a successful idle report.
+	ActiveInboundTree     map[string][]string
+	LegacyInboundActivity bool
+	LastOnlineMap         map[string]int64
 	// HostGroups carries the node's per-inbound host overrides (TLS/SNI/
 	// fingerprint), fetched only when the snapshot holds a not-yet-adopted tag.
 	HostGroups []*entity.HostGroup
@@ -1003,6 +1339,12 @@ func (r *Remote) FetchHostGroups(ctx context.Context) ([]*entity.HostGroup, erro
 	return groups, nil
 }
 
+func nodeEndpointUnsupported(err error) bool {
+	var status *remoteHTTPError
+	return errors.As(err, &status) &&
+		(status.code == http.StatusNotFound || status.code == http.StatusMethodNotAllowed)
+}
+
 func (r *Remote) fetchLegacyTrafficSnapshot(ctx context.Context) (*TrafficSnapshot, error) {
 	snap := &TrafficSnapshot{LastOnlineMap: map[string]int64{}}
 
@@ -1020,7 +1362,7 @@ func (r *Remote) fetchLegacyTrafficSnapshot(ctx context.Context) (*TrafficSnapsh
 	if err == nil && len(envTree.Obj) > 0 {
 		_ = decodeCappedValues(envTree.Obj, &snap.OnlineTree, maxNodeMapValues)
 	}
-	if len(snap.OnlineTree) == 0 {
+	if nodeEndpointUnsupported(err) {
 		envOnlines, err := r.do(ctx, http.MethodPost, "panel/api/clients/onlines", nil)
 		if err != nil {
 			logger.Warning("remote", r.node.Name, "onlines fetch failed:", err)
@@ -1038,6 +1380,7 @@ func (r *Remote) fetchLegacyTrafficSnapshot(ctx context.Context) (*TrafficSnapsh
 
 	envActiveInbounds, err := r.do(ctx, http.MethodPost, "panel/api/clients/activeInbounds", nil)
 	if err != nil {
+		snap.LegacyInboundActivity = nodeEndpointUnsupported(err)
 		logger.Debugf("remote %s active inbounds fetch failed: %v", r.node.Name, err)
 	} else if len(envActiveInbounds.Obj) > 0 {
 		_ = decodeCappedValues(envActiveInbounds.Obj, &snap.ActiveInboundTree, maxNodeMapValues)

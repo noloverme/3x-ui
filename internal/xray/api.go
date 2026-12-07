@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
@@ -61,7 +62,7 @@ var (
 
 // statsFamilies are polled one query each: outbound counters are named after third-party
 // subscription tags, and their reply must not take the clients' counters down with it.
-var statsFamilies = []string{"user>>>", "inbound>>>", "outbound>>>"}
+var statsFamilies = [...]string{"user>>>", "inbound>>>", "outbound>>>"}
 
 // maxStatsReplyBytes replaces gRPC's 4 MiB receive default, which a stats reply of about
 // 45k clients reaches alone; the peer is the panel's own core on loopback.
@@ -220,13 +221,26 @@ func (x *XrayAPI) AddInbound(inbound []byte) error {
 	return err
 }
 
+// InboundAddMayHaveApplied includes unclassified RPC errors from the core.
+func InboundAddMayHaveApplied(err error) bool {
+	if UserAddMayHaveApplied(err) {
+		return true
+	}
+	s, ok := status.FromError(err)
+	return ok && s.Code() == codes.Unknown && !IsExistingTagErr(err)
+}
+
 // DelInbound removes an inbound configuration from the Xray core by tag.
 func (x *XrayAPI) DelInbound(tag string) error {
+	return x.DelInboundContext(context.Background(), tag)
+}
+
+func (x *XrayAPI) DelInboundContext(ctx context.Context, tag string) error {
 	if x.HandlerServiceClient == nil {
 		return common.NewError("xray HandlerServiceClient is not initialized")
 	}
 	client := *x.HandlerServiceClient
-	ctx, cancel := context.WithTimeout(context.Background(), handlerRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, handlerRPCTimeout)
 	defer cancel()
 	_, err := client.RemoveInbound(ctx, &command.RemoveInboundRequest{
 		Tag: tag,
@@ -995,12 +1009,35 @@ func masqueUserPassword(user map[string]any) (string, error) {
 	return getRequiredUserString(user, "password")
 }
 
+// UserAddOp describes a user addition; Replace=false skips legacy SS pre-remove.
+type UserAddOp struct {
+	User    map[string]any
+	Replace bool
+}
+
+// UserAddMayHaveApplied identifies add results that must remain in the served history.
+func UserAddMayHaveApplied(err error) bool {
+	if err == nil {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Internal, codes.DataLoss:
+		return true
+	default:
+		return false
+	}
+}
+
 // AddUser adds a user to an inbound in the Xray core using the specified
 // protocol and user data. On a legacy shadowsocks inbound the add first drops
 // any existing holder of the email: that is the one inbound whose validator
 // does not reject a duplicate email, and a later removal would then drop just
 // one of the two registrations, leaving a disabled client able to connect.
 func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]any) error {
+	return x.addUserWithReplace(Protocol, inboundTag, user, true)
+}
+
+func (x *XrayAPI) addUserWithReplace(Protocol string, inboundTag string, user map[string]any, replace bool) error {
 	userEmail, err := getRequiredUserString(user, "email")
 	if err != nil {
 		return err
@@ -1019,7 +1056,7 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]an
 	}
 	client := *x.HandlerServiceClient
 
-	if account.Type == legacyShadowsocksAccountType {
+	if replace && account.Type == legacyShadowsocksAccountType {
 		_ = x.RemoveUser(inboundTag, userEmail)
 	}
 
@@ -1035,6 +1072,49 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]an
 		}),
 	})
 	return err
+}
+
+// AddUsers applies a batch of user additions concurrently over HTTP/2 gRPC.
+func (x *XrayAPI) AddUsers(Protocol string, inboundTag string, ops []UserAddOp, concurrency int) []error {
+	errs := make([]error, len(ops))
+	if len(ops) == 0 {
+		return errs
+	}
+	if x.HandlerServiceClient == nil {
+		err := common.NewError("xray HandlerServiceClient is not initialized")
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if len(ops) == 1 || concurrency == 1 {
+		for i, op := range ops {
+			errs[i] = x.addUserWithReplace(Protocol, inboundTag, op.User, op.Replace)
+		}
+		return errs
+	}
+	workers := min(concurrency, len(ops))
+	ch := make(chan int, len(ops))
+	for i := range ops {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				op := ops[idx]
+				errs[idx] = x.addUserWithReplace(Protocol, inboundTag, op.User, op.Replace)
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
 }
 
 // RemoveWireguardUsers removes every peer belonging to an email. WireGuard's
@@ -1108,13 +1188,16 @@ func (x *XrayAPI) RemoveWireguardPeer(inboundTag, publicKey string) error {
 
 // RemoveUser removes a user from an inbound in the Xray core by email.
 func (x *XrayAPI) RemoveUser(inboundTag, email string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return x.removeUser(ctx, inboundTag, email)
+}
+
+func (x *XrayAPI) removeUser(ctx context.Context, inboundTag, email string) error {
 	if x.HandlerServiceClient == nil {
 		return common.NewError("xray HandlerServiceClient is not initialized")
 	}
 	client := *x.HandlerServiceClient
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 
 	op := &command.RemoveUserOperation{Email: email}
 	req := &command.AlterInboundRequest{
@@ -1130,20 +1213,103 @@ func (x *XrayAPI) RemoveUser(inboundTag, email string) error {
 	return nil
 }
 
+// RemoveUsers removes a batch of users concurrently over HTTP/2 gRPC.
+func (x *XrayAPI) RemoveUsers(inboundTag string, emails []string, concurrency int) []error {
+	errs := make([]error, len(emails))
+	if len(emails) == 0 {
+		return errs
+	}
+	if x.HandlerServiceClient == nil {
+		err := common.NewError("xray HandlerServiceClient is not initialized")
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if len(emails) == 1 || concurrency == 1 {
+		for i, email := range emails {
+			errs[i] = x.RemoveUser(inboundTag, email)
+		}
+		return errs
+	}
+	workers := min(concurrency, len(emails))
+	ch := make(chan int, len(emails))
+	for i := range emails {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				errs[idx] = x.RemoveUser(inboundTag, emails[idx])
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
 // GetTraffic queries traffic statistics from the Xray core and reports what
 // accrued since the previous call; the counters themselves are never reset.
 // An untracked core's first response establishes a baseline. Fresh managed
 // cores, new counter names and counters that move backwards count from zero.
 func (x *XrayAPI) GetTraffic() ([]*Traffic, []*ClientTraffic, error) {
+	return x.getTraffic(context.Background(), false, nil)
+}
+
+// GetCompleteTraffic verifies the sample before consuming any counter deltas.
+// If supplied, confirm checks that it was read from the expected core after drain.
+func (x *XrayAPI) GetCompleteTraffic(ctx context.Context, confirm func(context.Context) error) ([]*Traffic, []*ClientTraffic, error) {
+	return x.getTraffic(ctx, true, confirm)
+}
+
+func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm func(context.Context) error) ([]*Traffic, []*ClientTraffic, error) {
 	if x.grpcClient == nil {
 		return nil, nil, common.NewError("xray api is not initialized")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	ctx, cancel := context.WithTimeout(ctx, time.Second*10)
 	defer cancel()
 
 	if x.StatsServiceClient == nil {
 		return nil, nil, common.NewError("xray StatusServiceClient is not initialized")
+	}
+
+	var responses [len(statsFamilies)]*statsService.QueryStatsResponse
+	var failed []error
+	for i, family := range statsFamilies {
+		if requireComplete && !x.statsBaselined[family] {
+			return nil, nil, fmt.Errorf("no accounting baseline for Xray traffic family %s", family)
+		}
+		resp, err := (*x.StatsServiceClient).QueryStats(ctx, &statsService.QueryStatsRequest{Pattern: family, Reset_: false})
+		if err != nil {
+			err = fmt.Errorf("%s: %w", family, err)
+			if requireComplete {
+				return nil, nil, err
+			}
+			failed = append(failed, err)
+			continue
+		}
+		responses[i] = resp
+	}
+	if len(failed) == len(statsFamilies) {
+		err := errors.Join(failed...)
+		logger.Debug("Failed to query Xray stats:", err)
+		return nil, nil, err
+	}
+	if requireComplete && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if confirm != nil {
+		if err := confirm(ctx); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	tagTrafficMap := make(map[string]*Traffic)
@@ -1151,13 +1317,10 @@ func (x *XrayAPI) GetTraffic() ([]*Traffic, []*ClientTraffic, error) {
 	if x.statsBaselined == nil {
 		x.statsBaselined = make(map[string]bool, len(statsFamilies))
 	}
-
 	var live []*statsService.Stat
-	var failed []error
-	for _, family := range statsFamilies {
-		resp, err := (*x.StatsServiceClient).QueryStats(ctx, &statsService.QueryStatsRequest{Pattern: family, Reset_: false})
-		if err != nil {
-			failed = append(failed, fmt.Errorf("%s: %w", family, err))
+	for i, family := range statsFamilies {
+		resp := responses[i]
+		if resp == nil {
 			continue
 		}
 		baselinePass := !x.statsBaselined[family]
@@ -1183,11 +1346,6 @@ func (x *XrayAPI) GetTraffic() ([]*Traffic, []*ClientTraffic, error) {
 				processClientTraffic(matches, value, emailTrafficMap)
 			}
 		}
-	}
-	if len(failed) == len(statsFamilies) {
-		err := errors.Join(failed...)
-		logger.Debug("Failed to query Xray stats:", err)
-		return nil, nil, err
 	}
 	for _, err := range failed {
 		logger.Warning("Failed to query Xray stats, counting the other families:", err)

@@ -17,6 +17,11 @@ import (
 func TestReconcileInbound_SkipsUnchanged(t *testing.T) {
 	var pushes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/panel/api/inbounds/add" {
+			pushes.Add(1)
+			_, _ = w.Write([]byte(`{"success":true,"obj":{"id":7,"tag":"in-1"}}`))
+			return
+		}
 		if r.Method == http.MethodPost && (strings.Contains(r.URL.Path, "/panel/api/inbounds/update/") ||
 			strings.Contains(r.URL.Path, "/panel/api/inbounds/add")) {
 			pushes.Add(1)
@@ -97,6 +102,30 @@ func TestDeleteClientInvalidatesOnlyInboundsStampedWithThatClient(t *testing.T) 
 	}
 }
 
+func TestDeleteClientDoesNotTreatUnverifiedAbsenceAsCompletion(t *testing.T) {
+	for _, test := range []struct {
+		name, body       string
+		wantErr, pending bool
+	}{
+		{"legacy exact absence", `{"success":false,"msg":"client \"e@x\" not found in any inbound or client record"}`, true, false},
+		{"legacy controller envelope", `{"success":false,"msg":"Error (client \"e@x\" not found in any inbound or client record\n)"}`, true, false},
+		{"typed pending", `{"success":true,"obj":{"deleteOutcome":"pending"}}`, false, true},
+		{"verified absence", `{"success":true,"obj":{"deleteOutcome":"verified_absent"}}`, false, false},
+		{"malformed typed outcome", `{"success":true,"obj":{"deleteOutcome":true}}`, true, false},
+		{"contradictory typed outcome", `{"success":true,"obj":{"deleteOutcome":"applied","nodePending":true}}`, true, false},
+		{"legacy downstream pending", `{"success":true,"obj":{"nodePending":true}}`, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, _ := newCountingNodeServer(t, test.body)
+			remote := NewRemote(nodeForPlainServer(t, server, "verify", "token"), nil)
+			result, err := remote.DeleteClient(t.Context(), "e@x")
+			if (err != nil) != test.wantErr || result.DownstreamPending != test.pending {
+				t.Fatalf("unexpected outcome: %+v %v", result, err)
+			}
+		})
+	}
+}
+
 type nodeCallCounts struct {
 	adds            atomic.Int32
 	inboundUpdates  atomic.Int32
@@ -109,6 +138,9 @@ func newCountingNodeServer(t *testing.T, clientsResp string) (*httptest.Server, 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/panel/api/inbounds/catalog":
+			_, _ = w.Write([]byte(`{"success":true,"obj":[]}`))
+			return
 		case strings.Contains(r.URL.Path, "/panel/api/inbounds/add"):
 			counts.adds.Add(1)
 		case strings.Contains(r.URL.Path, "/panel/api/inbounds/update/"):

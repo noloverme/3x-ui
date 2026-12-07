@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/database/inboundmove"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
@@ -22,6 +24,7 @@ type nodeConfigQueue struct {
 	groups     list.List
 	reconciles int
 	live       int
+	changed    chan struct{}
 }
 
 // Inbounds in the same group can push concurrently. A node-wide operation
@@ -48,6 +51,7 @@ const (
 	nodeClientDelta nodeConfigWork = iota
 	nodeFullClientDelete
 	nodeFullReconcile
+	nodeInboundMoveAdmission
 )
 
 func reserveNodeConfigTurn(nodeID, inboundID int, work nodeConfigWork) *nodeConfigTurn {
@@ -109,6 +113,10 @@ func (t *nodeConfigTurn) release() {
 		return
 	}
 	q, group := t.queue, t.group
+	if q.changed != nil {
+		close(q.changed)
+		q.changed = nil
+	}
 	lane := group.inbounds[t.inboundID]
 	wasReady := q.groups.Front() == group.position && lane.Front() == t.position
 	lane.Remove(t.position)
@@ -136,6 +144,31 @@ func (t *nodeConfigTurn) release() {
 	}
 }
 
+func (q *nodeConfigQueue) changes() <-chan struct{} {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	if q.changed == nil {
+		q.changed = make(chan struct{})
+	}
+	return q.changed
+}
+
+func (q *nodeConfigQueue) acquireLive() bool {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	if q.live >= inboundFanoutConcurrency {
+		return false
+	}
+	q.live++
+	return true
+}
+
+func (q *nodeConfigQueue) releaseLive() {
+	nodeConfigDispatchMu.Lock()
+	defer nodeConfigDispatchMu.Unlock()
+	q.live--
+}
+
 type inboundClientMutation struct {
 	lock *inboundMutationLock
 	turn *nodeConfigTurn
@@ -160,20 +193,41 @@ func (m *inboundClientMutation) close() {
 }
 
 func (m *inboundClientMutation) commit(inbound *model.Inbound, work nodeConfigWork, write func(*gorm.DB) error) error {
+	return m.commitThen(inbound, work, write, nil)
+}
+
+func (m *inboundClientMutation) commitThen(inbound *model.Inbound, work nodeConfigWork, write func(*gorm.DB) error, afterCommit func()) error {
+	guardedWrite := func(tx *gorm.DB) error {
+		var stored model.Inbound
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id", "node_id").Take(&stored, inbound.Id).Error; err != nil {
+			return err
+		}
+		if err := inboundmove.CheckInboundFence(tx.Statement.Context, tx, inbound.Id); err != nil {
+			return err
+		}
+		if differentInboundHosts(inbound.NodeID, stored.NodeID) {
+			return inboundmove.ErrIdentityMismatch
+		}
+		return write(tx)
+	}
 	if inbound.NodeID == nil {
-		return runSerializedTx(write)
+		return runSerializedTxThen(guardedWrite, afterCommit)
 	}
 	nodeID := *inbound.NodeID
 	queuedAt := time.Now()
 	var startedAt time.Time
 	err := runSerializedTxThen(func(tx *gorm.DB) error {
 		startedAt = time.Now()
-		if err := write(tx); err != nil {
+		if err := guardedWrite(tx); err != nil {
 			return err
 		}
 		return (&NodeService{}).MarkNodeDirtyTx(tx, nodeID)
 	}, func() {
 		m.turn = reserveNodeConfigTurn(nodeID, inbound.Id, work)
+		if afterCommit != nil {
+			afterCommit()
+		}
 	})
 	if !startedAt.IsZero() {
 		logger.Debugf("client node save: node_id=%d writer_wait_ms=%d tx_ms=%d success=%t", nodeID,
@@ -211,19 +265,11 @@ func (m *inboundClientMutation) push(s *ClientService, rt runtime.Runtime, inbou
 		return
 	}
 	// Conflicting turns wait without consuming a live slot.
-	nodeConfigDispatchMu.Lock()
-	if m.turn.queue.live >= inboundFanoutConcurrency {
-		nodeConfigDispatchMu.Unlock()
+	if !m.turn.queue.acquireLive() {
 		s.recordClientNodePush(nodeID, true, runtime.ClientApplyResult{}, errClientNodePushBusy)
 		return
 	}
-	m.turn.queue.live++
-	nodeConfigDispatchMu.Unlock()
-	defer func() {
-		nodeConfigDispatchMu.Lock()
-		m.turn.queue.live--
-		nodeConfigDispatchMu.Unlock()
-	}()
+	defer m.turn.queue.releaseLive()
 	ctx, cancel := nodePushContext()
 	defer cancel()
 	complete := false

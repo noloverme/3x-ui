@@ -1,5 +1,6 @@
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 import type { HostRecord } from '@/schemas/api/host';
+import type { InboundSummaryCounts } from '@/generated/types';
 
 export interface StreamHints {
   network: string;
@@ -45,6 +46,9 @@ export interface ClientCountEntry {
   depleted: string[];
   expiring: string[];
   online: string[];
+  onlineAttribution?: 'pending' | 'unavailable' | 'inbound' | 'node' | 'unsupported';
+  summary?: InboundSummaryCounts;
+  onlineTotal?: number | null;
 }
 
 export interface InboundSpeedEntry {
@@ -53,6 +57,7 @@ export interface InboundSpeedEntry {
 }
 
 export type RowAction =
+  | 'move'
   | 'edit'
   | 'showInfo'
   | 'export'
@@ -68,6 +73,7 @@ export type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds' | 'su
 export interface InboundListProps {
   dbInbounds: DBInboundRecord[];
   clientCount: Record<number, ClientCountEntry>;
+  clientCountsPending: boolean;
   onlineClients: string[];
   lastOnlineMap: Record<string, number>;
   inboundSpeed: Record<number, InboundSpeedEntry>;
