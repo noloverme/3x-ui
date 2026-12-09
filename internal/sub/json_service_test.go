@@ -696,6 +696,58 @@ func TestIsXrayOutboundValid(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "vless with empty id is invalid",
+			outbound: map[string]any{
+				"protocol":       "vless",
+				"settings":       map[string]any{"address": "198.51.100.1", "id": ""},
+				"streamSettings": map[string]any{"security": "reality"},
+			},
+			want: false,
+		},
+		{
+			name: "vless with invalid uuid is invalid",
+			outbound: map[string]any{
+				"protocol":       "vless",
+				"settings":       map[string]any{"address": "198.51.100.1", "id": "not-a-uuid"},
+				"streamSettings": map[string]any{"security": "reality"},
+			},
+			want: false,
+		},
+		{
+			name: "vless with valid uuid is valid",
+			outbound: map[string]any{
+				"protocol":       "vless",
+				"settings":       map[string]any{"address": "198.51.100.1", "id": "11111111-2222-4333-8444-555555555555"},
+				"streamSettings": map[string]any{"security": "reality"},
+			},
+			want: true,
+		},
+		{
+			name: "vless vnext with empty user id is invalid",
+			outbound: map[string]any{
+				"protocol": "vless",
+				"settings": map[string]any{
+					"vnext": []any{
+						map[string]any{
+							"address": "198.51.100.1",
+							"users":   []any{map[string]any{"id": ""}},
+						},
+					},
+				},
+				"streamSettings": map[string]any{"security": "tls"},
+			},
+			want: false,
+		},
+		{
+			name: "vmess with empty id is invalid",
+			outbound: map[string]any{
+				"protocol":       "vmess",
+				"settings":       map[string]any{"address": "198.51.100.1", "id": ""},
+				"streamSettings": map[string]any{"security": "none"},
+			},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

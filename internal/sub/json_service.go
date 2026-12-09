@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
@@ -685,9 +686,58 @@ func isPrivateHost(address string) bool {
 	return false
 }
 
+// hasValidOutboundUUID reports whether settings (when it carries an id or vnext
+// user list) has a parseable UUID, preventing Xray-core from failing with
+// "common/uuid: invalid UUID:" inside a balancer.
+func hasValidOutboundUUID(settings map[string]any) bool {
+	if settings == nil {
+		return true
+	}
+	if idRaw, hasID := settings["id"]; hasID {
+		idStr, ok := idRaw.(string)
+		if !ok {
+			return false
+		}
+		if _, err := uuid.Parse(strings.TrimSpace(idStr)); err != nil {
+			return false
+		}
+	}
+	if vnextRaw, hasVnext := settings["vnext"]; hasVnext {
+		vnext, ok := vnextRaw.([]any)
+		if !ok || len(vnext) == 0 {
+			return false
+		}
+		v0, ok := vnext[0].(map[string]any)
+		if !ok {
+			return false
+		}
+		if usersRaw, hasUsers := v0["users"]; hasUsers {
+			users, ok := usersRaw.([]any)
+			if !ok || len(users) == 0 {
+				return false
+			}
+			u0, ok := users[0].(map[string]any)
+			if !ok {
+				return false
+			}
+			if idRaw, hasID := u0["id"]; hasID {
+				idStr, ok := idRaw.(string)
+				if !ok {
+					return false
+				}
+				if _, err := uuid.Parse(strings.TrimSpace(idStr)); err != nil {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // isXrayOutboundValid verifies that an outbound satisfies Xray-core constraints.
 // Specifically, Xray strictly prohibits VLESS and Trojan without TLS or other encryption
-// unless the server address is a private IP or private domain (see Xray requiresTransportSecurity).
+// unless the server address is a private IP or private domain (see Xray requiresTransportSecurity),
+// and VLESS/VMess require a valid non-empty UUID.
 func isXrayOutboundValid(outbound map[string]any) bool {
 	if outbound == nil {
 		return false
@@ -698,10 +748,16 @@ func isXrayOutboundValid(outbound map[string]any) bool {
 	protocol, _ := outbound["protocol"].(string)
 	streamSettings, _ := outbound["streamSettings"].(map[string]any)
 	security, _ := streamSettings["security"].(string)
+	settings, _ := outbound["settings"].(map[string]any)
+
+	if protocol == "vless" || protocol == "vmess" {
+		if !hasValidOutboundUUID(settings) {
+			return false
+		}
+	}
 
 	if protocol == "vless" {
 		if security != "tls" && security != "reality" {
-			settings, _ := outbound["settings"].(map[string]any)
 			encryption, _ := settings["encryption"].(string)
 			if encryption == "" || encryption == "none" {
 				address, _ := settings["address"].(string)
@@ -721,7 +777,6 @@ func isXrayOutboundValid(outbound map[string]any) bool {
 
 	if protocol == "trojan" {
 		if security != "tls" && security != "reality" {
-			settings, _ := outbound["settings"].(map[string]any)
 			address, _ := settings["address"].(string)
 			if address == "" {
 				if servers, ok := settings["servers"].([]any); ok && len(servers) > 0 {
