@@ -1386,6 +1386,7 @@
       "dragToReorder": "Drag to reorder {name}"
     },
     "nodes": {
+      "configSyncPending": "Config sync pending",
       "restartXray": "Restart Xray",
       "restartPanel": "Restart Panel",
       "restartConfirmTitle": "Restart {name}?",

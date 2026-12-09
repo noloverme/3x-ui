@@ -3,6 +3,9 @@ import { z } from 'zod';
 export const BlockerCodeSchema = z.string();
 export type BlockerCode = z.infer<typeof BlockerCodeSchema>;
 
+export const CategorySchema = z.string();
+export type Category = z.infer<typeof CategorySchema>;
+
 export const CountsSchema = z.lazy(() => InboundSummaryCountsSchema);
 export type Counts = z.infer<typeof CountsSchema>;
 
@@ -1134,6 +1137,25 @@ export const InboundSchema = z.object({
 });
 export type Inbound = z.infer<typeof InboundSchema>;
 
+export const InboundBadgeClientSchema = z.object({
+  comment: z.string(),
+  email: z.string(),
+});
+export type InboundBadgeClient = z.infer<typeof InboundBadgeClientSchema>;
+
+export const InboundBadgePageSchema = z.object({
+  available: z.boolean(),
+  hasMore: z.boolean(),
+  items: z.array(z.lazy(() => InboundBadgeClientSchema)),
+  observedAt: z.number().int(),
+  page: z.number().int(),
+  pageSize: z.number().int(),
+  revision: z.string(),
+  stale: z.boolean(),
+  total: z.number().int(),
+});
+export type InboundBadgePage = z.infer<typeof InboundBadgePageSchema>;
+
 export const InboundClientIpsSchema = z.object({
   clientEmail: z.string(),
   id: z.number().int(),
@@ -1238,7 +1260,9 @@ export const InboundSummaryRowSchema = z.object({
   lastTrafficResetTime: z.number().int(),
   listen: z.string(),
   network: z.string(),
+  nextRefreshAt: z.number().int().optional(),
   nodeId: z.number().int().nullable().optional(),
+  observedAt: z.number().int().optional(),
   online: z.number().int().nullable().optional(),
   onlineAttribution: z.string(),
   originNodeGuid: z.string(),
@@ -1494,6 +1518,7 @@ export const NodeTrafficSnapshotV1Schema = z.object({
   onlineTree: z.record(z.string(), z.array(z.string())),
   revision: z.string(),
   structure: z.lazy(() => NodeSnapshotStructureSchema).nullable().optional(),
+  structureRevision: z.string().optional(),
   version: z.number().int(),
 });
 export type NodeTrafficSnapshotV1 = z.infer<typeof NodeTrafficSnapshotV1Schema>;
