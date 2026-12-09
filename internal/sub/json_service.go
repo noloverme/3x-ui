@@ -261,7 +261,47 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
 	if err := subReq.validateWireguardDevice(); err != nil {
 		return "", "", err
 	}
-	entries = s.appendBalancerEntries(entries, hidden, balancers)
+
+	var externalConfigs []json_util.RawMessage
+	var externalSources []subConfigEntry
+	for _, ext := range externalLinks {
+		if ext.Enable {
+			hasEnabledClient = true
+		}
+		if !ext.Active {
+			seenEmails[ext.Email] = struct{}{}
+			hasInactiveExternal = true
+			continue
+		}
+		for _, el := range expandEntry(ext) {
+			outbound := parsedExternalOutbound(el.Link)
+			if outbound == nil {
+				continue
+			}
+			seenEmails[ext.Email] = struct{}{}
+			remark := el.Name
+			if remark == "" {
+				remark = ext.Email
+			}
+			newOutbounds := []json_util.RawMessage{outbound}
+			newOutbounds = append(newOutbounds, s.defaultOutbounds...)
+			newConfigJson := make(map[string]any)
+			maps.Copy(newConfigJson, s.bakedTemplate())
+			newConfigJson["outbounds"] = newOutbounds
+			newConfigJson["remarks"] = remark
+			newConfig, _ := json.Marshal(newConfigJson)
+			externalConfigs = append(externalConfigs, newConfig)
+			if s.autoSelect {
+				externalSources = append(externalSources, subConfigEntry{
+					kind:    0,
+					id:      -(len(externalSources) + 1),
+					configs: []json_util.RawMessage{newConfig},
+				})
+			}
+		}
+	}
+
+	entries = s.appendBalancerEntries(entries, append(slices.Clip(hidden), externalSources...), balancers)
 
 	// Inbounds arrive sorted by (sub_sort_index, id); balancers interleave by
 	// the same key and, on an equal number, follow the inbound group.
@@ -295,35 +335,7 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
 	for _, entry := range entries {
 		configArray = append(configArray, entry.configs...)
 	}
-	for _, ext := range externalLinks {
-		if ext.Enable {
-			hasEnabledClient = true
-		}
-		if !ext.Active {
-			seenEmails[ext.Email] = struct{}{}
-			hasInactiveExternal = true
-			continue
-		}
-		for _, el := range expandEntry(ext) {
-			outbound := parsedExternalOutbound(el.Link)
-			if outbound == nil {
-				continue
-			}
-			seenEmails[ext.Email] = struct{}{}
-			remark := el.Name
-			if remark == "" {
-				remark = ext.Email
-			}
-			newOutbounds := []json_util.RawMessage{outbound}
-			newOutbounds = append(newOutbounds, s.defaultOutbounds...)
-			newConfigJson := make(map[string]any)
-			maps.Copy(newConfigJson, s.bakedTemplate())
-			newConfigJson["outbounds"] = newOutbounds
-			newConfigJson["remarks"] = remark
-			newConfig, _ := json.Marshal(newConfigJson)
-			configArray = append(configArray, newConfig)
-		}
-	}
+	configArray = append(configArray, externalConfigs...)
 
 	if len(configArray) == 0 && !hasInactiveExternal && !hasBoundClosed {
 		return "", "", nil
@@ -735,10 +747,75 @@ func hasValidOutboundUUID(settings map[string]any) bool {
 	return true
 }
 
-// isXrayOutboundValid verifies that an outbound satisfies Xray-core constraints.
-// Specifically, Xray strictly prohibits VLESS and Trojan without TLS or other encryption
-// unless the server address is a private IP or private domain (see Xray requiresTransportSecurity),
-// and VLESS/VMess require a valid non-empty UUID.
+func hasValidPort(v any) bool {
+	switch p := v.(type) {
+	case float64:
+		return p > 0 && p <= 65535
+	case int:
+		return p > 0 && p <= 65535
+	case int64:
+		return p > 0 && p <= 65535
+	default:
+		return false
+	}
+}
+
+func firstEndpointMap(settings map[string]any, key string) (map[string]any, bool) {
+	if settings == nil {
+		return nil, false
+	}
+	raw, exists := settings[key]
+	if !exists {
+		return nil, false
+	}
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil, true
+	}
+	first, ok := items[0].(map[string]any)
+	if !ok {
+		return nil, true
+	}
+	return first, true
+}
+
+func validateEndpointAddressAndPort(settings map[string]any, listKey string) bool {
+	if settings == nil {
+		return true
+	}
+	if addrRaw, hasAddr := settings["address"]; hasAddr {
+		if addr, ok := addrRaw.(string); !ok || strings.TrimSpace(addr) == "" {
+			return false
+		}
+	}
+	if portRaw, hasPort := settings["port"]; hasPort {
+		if !hasValidPort(portRaw) {
+			return false
+		}
+	}
+	if listKey != "" {
+		if first, exists := firstEndpointMap(settings, listKey); exists {
+			if first == nil {
+				return false
+			}
+			if addrRaw, hasAddr := first["address"]; hasAddr {
+				if addr, ok := addrRaw.(string); !ok || strings.TrimSpace(addr) == "" {
+					return false
+				}
+			}
+			if portRaw, hasPort := first["port"]; hasPort {
+				if !hasValidPort(portRaw) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// isXrayOutboundValid verifies that an outbound satisfies Xray-core constraints
+// across all supported protocols (VLESS, VMess, Trojan, Shadowsocks, Hysteria,
+// MASQUE, WireGuard), so broken members are skipped instead of breaking the balancer.
 func isXrayOutboundValid(outbound map[string]any) bool {
 	if outbound == nil {
 		return false
@@ -751,22 +828,18 @@ func isXrayOutboundValid(outbound map[string]any) bool {
 	security, _ := streamSettings["security"].(string)
 	settings, _ := outbound["settings"].(map[string]any)
 
-	if protocol == "vless" || protocol == "vmess" {
-		if !hasValidOutboundUUID(settings) {
+	switch protocol {
+	case "vless":
+		if !hasValidOutboundUUID(settings) || !validateEndpointAddressAndPort(settings, "vnext") {
 			return false
 		}
-	}
-
-	if protocol == "vless" {
 		if security != "tls" && security != "reality" {
 			encryption, _ := settings["encryption"].(string)
 			if encryption == "" || encryption == "none" {
 				address, _ := settings["address"].(string)
 				if address == "" {
-					if vnext, ok := settings["vnext"].([]any); ok && len(vnext) > 0 {
-						if v0, ok := vnext[0].(map[string]any); ok {
-							address, _ = v0["address"].(string)
-						}
+					if v0, exists := firstEndpointMap(settings, "vnext"); exists && v0 != nil {
+						address, _ = v0["address"].(string)
 					}
 				}
 				if !isPrivateHost(address) {
@@ -774,20 +847,78 @@ func isXrayOutboundValid(outbound map[string]any) bool {
 				}
 			}
 		}
-	}
-
-	if protocol == "trojan" {
+	case "vmess":
+		if !hasValidOutboundUUID(settings) || !validateEndpointAddressAndPort(settings, "vnext") {
+			return false
+		}
+	case "trojan":
+		if !validateEndpointAddressAndPort(settings, "servers") {
+			return false
+		}
+		if pwRaw, hasPw := settings["password"]; hasPw {
+			if pw, ok := pwRaw.(string); !ok || pw == "" {
+				return false
+			}
+		}
+		if s0, exists := firstEndpointMap(settings, "servers"); exists && s0 != nil {
+			if pwRaw, hasPw := s0["password"]; hasPw {
+				if pw, ok := pwRaw.(string); !ok || pw == "" {
+					return false
+				}
+			}
+		}
 		if security != "tls" && security != "reality" {
 			address, _ := settings["address"].(string)
 			if address == "" {
-				if servers, ok := settings["servers"].([]any); ok && len(servers) > 0 {
-					if s0, ok := servers[0].(map[string]any); ok {
-						address, _ = s0["address"].(string)
-					}
+				if s0, exists := firstEndpointMap(settings, "servers"); exists && s0 != nil {
+					address, _ = s0["address"].(string)
 				}
 			}
 			if !isPrivateHost(address) {
 				return false
+			}
+		}
+	case "shadowsocks":
+		if !validateEndpointAddressAndPort(settings, "servers") {
+			return false
+		}
+		if s0, exists := firstEndpointMap(settings, "servers"); exists && s0 != nil {
+			if method, _ := s0["method"].(string); strings.TrimSpace(method) == "" {
+				return false
+			}
+			if pw, _ := s0["password"].(string); pw == "" {
+				return false
+			}
+		}
+	case "hysteria":
+		if !validateEndpointAddressAndPort(settings, "") {
+			return false
+		}
+		if verRaw, hasVer := settings["version"]; hasVer {
+			if !hasValidPort(verRaw) {
+				return false
+			}
+		}
+		if hyStream, ok := streamSettings["hysteriaSettings"].(map[string]any); ok {
+			if auth, _ := hyStream["auth"].(string); auth == "" {
+				return false
+			}
+		}
+	case "masque":
+		if !validateEndpointAddressAndPort(settings, "") {
+			return false
+		}
+	case "wireguard":
+		if settings != nil {
+			if skRaw, hasSK := settings["secretKey"]; hasSK {
+				if sk, ok := skRaw.(string); !ok || strings.TrimSpace(sk) == "" {
+					return false
+				}
+			}
+			if peersRaw, hasPeers := settings["peers"]; hasPeers {
+				if peers, ok := peersRaw.([]any); !ok || len(peers) == 0 {
+					return false
+				}
 			}
 		}
 	}
@@ -1370,6 +1501,9 @@ func (s *SubJsonService) genHy(subReq *SubService, inbound *model.Inbound, newSt
 
 	var stream map[string]any
 	version, _ := subReq.linkSettings(inbound)["version"].(float64)
+	if int(version) == 0 {
+		version = 2
+	}
 	outbound.Settings = map[string]any{
 		"version": int(version),
 		"address": inbound.Listen,

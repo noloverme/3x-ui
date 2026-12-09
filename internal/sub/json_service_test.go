@@ -7,7 +7,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/xtls/xray-core/infra/conf"
+
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
 )
 
@@ -748,6 +751,63 @@ func TestIsXrayOutboundValid(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "hysteria valid is valid",
+			outbound: map[string]any{
+				"protocol": "hysteria",
+				"settings": map[string]any{"address": "198.51.100.1", "port": 443, "version": 2},
+				"streamSettings": map[string]any{
+					"network":          "hysteria",
+					"security":         "tls",
+					"hysteriaSettings": map[string]any{"version": 2, "auth": "secret"},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "hysteria empty auth is invalid",
+			outbound: map[string]any{
+				"protocol": "hysteria",
+				"settings": map[string]any{"address": "198.51.100.1", "port": 443, "version": 2},
+				"streamSettings": map[string]any{
+					"network":          "hysteria",
+					"security":         "tls",
+					"hysteriaSettings": map[string]any{"version": 2, "auth": ""},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "hysteria version 0 is invalid",
+			outbound: map[string]any{
+				"protocol": "hysteria",
+				"settings": map[string]any{"address": "198.51.100.1", "port": 443, "version": 0},
+				"streamSettings": map[string]any{
+					"network":          "hysteria",
+					"security":         "tls",
+					"hysteriaSettings": map[string]any{"version": 2, "auth": "secret"},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "shadowsocks empty password is invalid",
+			outbound: map[string]any{
+				"protocol": "shadowsocks",
+				"settings": map[string]any{
+					"servers": []any{map[string]any{"address": "198.51.100.1", "port": 443, "method": "aes-256-gcm", "password": ""}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "wireguard empty secretKey is invalid",
+			outbound: map[string]any{
+				"protocol": "wireguard",
+				"settings": map[string]any{"secretKey": "", "peers": []any{map[string]any{"endpoint": "198.51.100.1:51820"}}},
+			},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -852,5 +912,72 @@ func TestGenWireguardOutboundCarriesFinalMask(t *testing.T) {
 	}
 	if len(out.StreamSettings.Finalmask.UDP) != 1 || out.StreamSettings.Finalmask.UDP[0].Type != "salamander" {
 		t.Fatalf("outbound = %s, want salamander finalmask", raw)
+	}
+}
+
+func TestAutoSelectBalancerAllProtocolsParseWithXray(t *testing.T) {
+	s := NewSubJsonService("", "", "", "", nil)
+	s.SetAutoSelect(true, "Auto")
+
+	links := []string{
+		"vless://11111111-2222-4333-8444-555555555555@198.51.100.1:443?type=tcp&security=tls&sni=example.com#vless-node",
+		"vmess://eyJhZGQiOiIxOTguNTEuMTAwLjIiLCJhaWQiOjAsImlkIjoiMTExMTExMTEtMjIyMi00MzMzLTg0NDQtNTU1NTU1NTU1NTU1IiwibmV0IjoidGNwIiwicG9ydCI6NDQzLCJwcyI6InZtZXNzLW5vZGUiLCJzY3kiOiJhdXRvIiwidGxzIjoidGxzIiwidiI6IjIifQ==",
+		"trojan://pass123@198.51.100.3:443?sni=example.com#trojan-node",
+		"ss://YWVzLTI1Ni1nY206c2VjcmV0@198.51.100.4:8388#ss-node",
+		"hysteria2://hy2pass@198.51.100.5:443?sni=example.com#hy2-node",
+	}
+
+	var sources []subConfigEntry
+	var inboundIds []int
+	for i, rawLink := range links {
+		ob := parsedExternalOutbound(rawLink)
+		if ob == nil {
+			t.Fatalf("parsedExternalOutbound failed for %q", rawLink)
+		}
+		outbounds := append([]json_util.RawMessage{ob}, s.defaultOutbounds...)
+		doc := map[string]any{
+			"outbounds": outbounds,
+		}
+		b, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := -(i + 1)
+		inboundIds = append(inboundIds, id)
+		sources = append(sources, subConfigEntry{
+			kind:    0,
+			id:      id,
+			configs: []json_util.RawMessage{b},
+		})
+	}
+
+	entryProxies := make([][]map[string]any, len(sources))
+	for i, entry := range sources {
+		for _, cfg := range entry.configs {
+			if p := extractProxyOutbound(cfg); p != nil {
+				entryProxies[i] = append(entryProxies[i], p)
+			}
+		}
+	}
+
+	autoBal := &model.SubBalancer{
+		Id:         0,
+		Remark:     "Auto",
+		Strategy:   "leastPing",
+		InboundIds: inboundIds,
+		Enabled:    true,
+	}
+	raw := s.buildBalancerConfig(autoBal, sources, entryProxies)
+	if raw == nil {
+		t.Fatal("buildBalancerConfig returned nil")
+	}
+
+	// Must parse cleanly in Xray-core across all protocols (vless, vmess, trojan, shadowsocks, hysteria).
+	var cfg conf.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal multi-protocol balancer config: %v\n%s", err, string(raw))
+	}
+	if _, err := cfg.Build(); err != nil {
+		t.Fatalf("Xray-core failed to build multi-protocol balancer config: %v\n%s", err, string(raw))
 	}
 }
