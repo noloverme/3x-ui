@@ -6,6 +6,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec/nodepb"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/mcp"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
@@ -133,6 +134,7 @@ var nodeSyncScopeAllow = map[string]map[string]struct{}{
 	"/clients/add":                 {http.MethodPost: {}},
 	"/clients/del/:email":          {http.MethodPost: {}},
 	"/clients/del":                 {http.MethodPost: {}, http.MethodDelete: {}},
+	"/clients/retireReplica":       {http.MethodPost: {}},
 	"/clients/:email/detach":       {http.MethodPost: {}},
 	"/clients/update/:email":       {http.MethodPost: {}},
 	"/clients/update":              {http.MethodPost: {}},
@@ -183,6 +185,14 @@ func (a *APIController) enforceTokenScope(c *gin.Context) {
 		return
 	}
 	deny := func() {
+		if wantsProtobufResponse(c) {
+			writeProtoEnvelope(c, http.StatusForbidden, &nodepb.Envelope{
+				Success: false,
+				Msg:     "this API token is not permitted to access this endpoint",
+			})
+			c.Abort()
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 			"success": false,
 			"msg":     "this API token is not permitted to access this endpoint",

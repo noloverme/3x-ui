@@ -245,6 +245,18 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// NormalizeInboundWireJSON applies the same raw JSON field semantics as a
+// marshaled and decoded Inbound, keeping number tokens and object order intact.
+func NormalizeInboundWireJSON(value string) string {
+	if value == "" {
+		return ""
+	}
+	// jsonStringFieldToRaw always returns valid JSON. Marshal applies the
+	// same compaction and HTML escaping as Inbound.MarshalJSON.
+	raw, _ := json.Marshal(jsonStringFieldToRaw(value))
+	return jsonStringFieldFromRaw(raw)
+}
+
 func jsonStringFieldToRaw(s string) json.RawMessage {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
@@ -1087,6 +1099,10 @@ type ClientRecord struct {
 	SyncOrphanedAt int64 `json:"-" gorm:"column:sync_orphaned_at;default:0"`
 	// The node whose merge orphaned the record: only that node may take it back.
 	SyncOrphanedBy int `json:"-" gorm:"column:sync_orphaned_by;default:0"`
+	// Receiver-side upstream ownership provenance for conditional replica retirement.
+	// Empty on all historical pre-upgrade rows and never backfilled by assumption.
+	ReplicaOwnerGuid  string `json:"-" gorm:"column:replica_owner_guid;not null;default:'';index:idx_clients_replica_owner"`
+	ReplicaProvenance string `json:"-" gorm:"column:replica_provenance;not null;default:''"`
 }
 
 func (ClientRecord) TableName() string { return "clients" }
@@ -1193,7 +1209,7 @@ type ClientInbound struct {
 	InboundId    int    `json:"inboundId" gorm:"primaryKey;column:inbound_id;index"`
 	FlowOverride string `json:"flowOverride" gorm:"column:flow_override"`
 	CreatedAt    int64  `json:"createdAt" gorm:"autoCreateTime:milli"`
-	// Incarnation changes only when the membership is inserted.
+	// Incarnation identifies a local membership across ordinary edits.
 	Incarnation string `json:"-" gorm:"->;not null;default:''"`
 }
 

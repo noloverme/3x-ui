@@ -18,6 +18,9 @@ export type GeoKind = z.infer<typeof GeoKindSchema>;
 export const MasterClientCertProviderSchema = z.unknown();
 export type MasterClientCertProvider = z.infer<typeof MasterClientCertProviderSchema>;
 
+export const MasterGuidProviderSchema = z.unknown();
+export type MasterGuidProvider = z.infer<typeof MasterGuidProviderSchema>;
+
 export const OnlineAPISupportSchema = z.number().int();
 export type OnlineAPISupport = z.infer<typeof OnlineAPISupportSchema>;
 
@@ -26,6 +29,9 @@ export type ProcessState = z.infer<typeof ProcessStateSchema>;
 
 export const ProtocolSchema = z.string();
 export type Protocol = z.infer<typeof ProtocolSchema>;
+
+export const ReplicaRetireConflictSchema = z.string();
+export type ReplicaRetireConflict = z.infer<typeof ReplicaRetireConflictSchema>;
 
 export const RowSchema = z.lazy(() => InboundSummaryRowSchema);
 export type Row = z.infer<typeof RowSchema>;
@@ -1226,6 +1232,7 @@ export const InboundOptionSchema = z.object({
   ssMethod: z.string(),
   tag: z.string(),
   tlsFlowCapable: z.boolean(),
+  tlsServerName: z.string().optional(),
   tuicServer: z.lazy(() => TuicServerSettingsSchema).nullable().optional(),
   wgClientAllowedIPs: z.string().optional(),
   wgDns: z.string().optional(),
@@ -1281,6 +1288,15 @@ export const InboundSummaryRowSchema = z.object({
   up: z.number().int(),
 });
 export type InboundSummaryRow = z.infer<typeof InboundSummaryRowSchema>;
+
+export const InboundTagChangeCheckSchema = z.object({
+  loopbackRefs: z.number().int(),
+  reason: z.string(),
+  routingRefs: z.number().int(),
+  unchanged: z.boolean(),
+  valid: z.boolean(),
+});
+export type InboundTagChangeCheck = z.infer<typeof InboundTagChangeCheckSchema>;
 
 export const InboundTrafficSummarySchema = z.object({
   down: z.number().int(),
@@ -1572,6 +1588,23 @@ export const NodeViewSchema = z.object({
   xrayVersion: z.string(),
 });
 export type NodeView = z.infer<typeof NodeViewSchema>;
+
+export const OpenVPNFindingSchema = z.object({
+  capability: z.string(),
+  code: z.string().optional(),
+  directive: z.string().optional(),
+  line: z.number().int(),
+});
+export type OpenVPNFinding = z.infer<typeof OpenVPNFindingSchema>;
+
+export const OpenVPNPreflightReportSchema = z.object({
+  entries: z.array(z.lazy(() => OpenVPNFindingSchema)),
+  inspected: z.boolean(),
+  terminal: z.lazy(() => OpenVPNFindingSchema).nullable().optional(),
+  truncated: z.boolean(),
+  validated: z.boolean(),
+});
+export type OpenVPNPreflightReport = z.infer<typeof OpenVPNPreflightReportSchema>;
 
 export const OutboundTrafficsSchema = z.object({
   down: z.number().int(),
